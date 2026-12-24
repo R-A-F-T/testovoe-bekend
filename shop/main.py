@@ -32,32 +32,6 @@ except ConfigError as exc:
 app = FastAPI()
 register_error_handlers(app)
 
-GAMES = [
-    {
-        "slug": "star-arena",
-        "title": "Star Arena",
-        "fields": [{"name": "player_id", "label": "ID игрока", "pattern": "[0-9]{6,12}"}],
-        "packs": [
-            {"id": "sa-100", "title": "100 звёзд", "price": "300.00"},
-            {"id": "sa-500", "title": "500 звёзд", "price": "704.00"},
-        ],
-    },
-    {
-        "slug": "nova-legends",
-        "title": "Nova Legends",
-        "fields": [
-            {"name": "player_id", "label": "ID игрока", "pattern": "[0-9]{6,12}"},
-            {"name": "server", "label": "Сервер", "options": ["eu", "asia"]},
-        ],
-        "packs": [
-            {"id": "nl-60", "title": "60 кристаллов", "price": "195.00"},
-            {"id": "nl-10", "title": "10 кристаллов", "price": "40.50"},
-        ],
-    },
-]
-GAME_BY_SLUG = {game["slug"]: game for game in GAMES}
-
-
 def connect():
     return psycopg.connect(DB_URL)
 
@@ -170,7 +144,7 @@ def create_order(body: OrderIn):
         raise ApiError(422, "unknown_pack")
     sku = pack_def.sku
     price = pack_def.price
-    validate_game_fields(fields, GAME_BY_SLUG[game])
+    validate_game_fields(fields, {"fields": SETTINGS.game_fields(game)})
 
     with connect() as con:
         cur = con.cursor()

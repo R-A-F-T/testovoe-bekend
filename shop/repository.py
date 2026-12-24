@@ -135,14 +135,31 @@ class Repository:
             "from orders where id = %s", (order_id,)
         ).fetchone()
 
-    def orders_for_user(self, user_id):
-        return self.con.execute("select id, created_at from orders where user_id = %s", (user_id,)).fetchall()
+    def user_orders_page(self, user_id, limit, offset):
+        total = self.con.execute("select count(*) from orders where user_id = %s", (user_id,)).fetchone()[0]
+        rows = self.con.execute(
+            "select id, nickname, status, qty, delivered, total, pay_bonuses, pay_amount, pay_url, "
+            "split_clan, split_cashback, split_referral, split_discount, split_shop "
+            "from orders where user_id = %s order by created_at desc, id desc limit %s offset %s",
+            (user_id, limit, offset)).fetchall()
+        return total, rows
 
-    def all_order_fields(self):
-        return self.con.execute("select id, fields, created_at from orders").fetchall()
+    def find_orders_by_player(self, player_id, limit=50):
+        return self.con.execute(
+            "select id, nickname, status, qty, delivered, total, pay_bonuses, pay_amount, pay_url, "
+            "split_clan, split_cashback, split_referral, split_discount, split_shop "
+            "from orders where fields ->> 'player_id' = %s order by created_at desc, id desc limit %s",
+            (player_id, limit)).fetchall()
 
-    def all_orders_for_report(self):
-        return self.con.execute("select game, status, total, delivered, created_at from orders").fetchall()
+    def sales_report(self, date_from, date_to):
+        return self.con.execute(
+            "select (created_at at time zone 'Europe/Moscow')::date as day, game, "
+            "count(*), sum(delivered), sum(total) "
+            "from orders where status in ('completed', 'partially_completed') "
+            "and created_at >= (%s::date::timestamp at time zone 'Europe/Moscow') "
+            "and created_at < ((%s::date + 1)::timestamp at time zone 'Europe/Moscow') "
+            "group by 1, 2 order by 1, 2",
+            (date_from, date_to)).fetchall()
 
     def insert_payment(self, payment_id, order_id, amount, now):
         row = self.con.execute(

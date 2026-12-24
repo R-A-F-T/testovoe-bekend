@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 import uuid
-from datetime import timedelta, timezone
+from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 import httpx
@@ -156,9 +156,7 @@ def create_order(body: OrderIn):
     return order_json(order_id)
 
 
-def order_json(order_id) -> OrderOut | None:
-    with repository(DB) as tx:
-        o = tx.get_order_row(order_id)
+def build_order(o) -> OrderOut | None:
     if not o:
         return None
     return OrderOut(
@@ -176,6 +174,12 @@ def order_json(order_id) -> OrderOut | None:
     )
 
 
+def order_json(order_id) -> OrderOut | None:
+    with repository(DB) as tx:
+        o = tx.get_order_row(order_id)
+    return build_order(o)
+
+
 @app.get("/orders/{order_id}", response_model=OrderOut)
 def get_order(order_id: str):
     o = order_json(order_id)
@@ -186,12 +190,10 @@ def get_order(order_id: str):
 
 @app.get("/users/{user_id}/orders", response_model=OrdersPageOut)
 def user_orders(user_id: str, page: int = 1, per_page: int = 20):
+    offset = (page - 1) * per_page
     with repository(DB) as tx:
-        rows = tx.orders_for_user(user_id)
-    rows.sort(key=lambda r: (r[1], r[0]), reverse=True)
-    items = [order_json(r[0]) for r in rows]
-    start = (page - 1) * per_page
-    return OrdersPageOut(total=len(items), page=page, items=items[start:start + per_page])
+        total, rows = tx.user_orders_page(user_id, per_page, offset)
+    return OrdersPageOut(total=total, page=page, items=[build_order(r) for r in rows])
 
 
 @app.get("/orders", response_model=list[OrderOut])
@@ -199,40 +201,19 @@ def find_orders(request: Request):
     values = list(request.query_params.values())
     if not values:
         raise ApiError(422, "bad_request")
-    wanted = values[0]
     with repository(DB) as tx:
-        rows = tx.all_order_fields()
-    found = []
-    for r in rows:
-        fields = r[1] if isinstance(r[1], dict) else json.loads(r[1])
-        if any(isinstance(value, str) and value == wanted for value in fields.values()):
-            found.append(r)
-    found.sort(key=lambda r: (r[2], r[0]), reverse=True)
-    return [order_json(r[0]) for r in found[:50]]
+        rows = tx.find_orders_by_player(values[0], 50)
+    return [build_order(r) for r in rows]
 
 
 @app.get("/reports/sales", response_model=list[SalesRowOut])
 def sales_report(date_from: str = Query(alias="from"), date_to: str = Query(alias="to")):
     with repository(DB) as tx:
-        rows = tx.all_orders_for_report()
-    msk = timezone(timedelta(hours=3))
-    res = {}
-    for r in rows:
-        day = r[4].astimezone(msk).strftime("%Y-%m-%d")
-        if day < date_from or day > date_to:
-            continue
-        if r[1] != "completed" and r[1] != "partially_completed":
-            continue
-        if (day, r[0]) not in res:
-            res[(day, r[0])] = [0, 0, Decimal("0")]
-        res[(day, r[0])][0] += 1
-        res[(day, r[0])][1] += r[3]
-        res[(day, r[0])][2] += r[2]
-    out = []
-    for k in sorted(res):
-        out.append(SalesRowOut(date=k[0], game=k[1], orders=res[k][0], delivered=res[k][1],
-                               revenue=money(res[k][2])))
-    return out
+        rows = tx.sales_report(date_from, date_to)
+    return [
+        SalesRowOut(date=str(r[0]), game=r[1], orders=r[2], delivered=r[3], revenue=money(r[4]))
+        for r in rows
+    ]
 
 
 def accept_payment(event):

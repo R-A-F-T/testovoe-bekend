@@ -52,9 +52,87 @@ def test_история_заказов_покупателя(api):
     assert [i["id"] for i in page["items"]] == [second["id"], first["id"]]
 
 
-def test_неизвестный_товар_сейчас_404_текстом(api):
+def test_неизвестный_товар(api):
     r = api.post("/orders", json=order_body(create_user(api), pack="sa-999"))
-    assert (r.status_code, r.json()) == (404, {"error": "товар не найден"})
+    assert (r.status_code, r.json()) == (422, {"code": "unknown_pack"})
+
+
+def test_неверное_количество(api):
+    r = api.post("/orders", json=order_body(create_user(api), qty=11))
+    assert (r.status_code, r.json()) == (422, {"code": "bad_request"})
+
+
+def test_плохие_поля(api):
+    u = create_user(api)
+    r = api.post("/orders", json=order_body(u, fields={"player_id": "abc"}))
+    assert (r.status_code, r.json()) == (422, {"code": "bad_fields"})
+    r = api.post("/orders", json=order_body(u, game="nova-legends", pack="nl-60",
+                                            fields={"player_id": "71234567", "server": "mars"}))
+    assert (r.status_code, r.json()) == (422, {"code": "bad_fields"})
+
+
+def test_покупатель_не_найден(api):
+    r = api.post("/orders", json=order_body("нет-такого"))
+    assert (r.status_code, r.json()) == (422, {"code": "unknown_user"})
+
+
+def test_игрок_не_найден(api):
+    r = api.post("/orders", json=order_body(create_user(api), fields={"player_id": "40412345"}))
+    assert (r.status_code, r.json()) == (422, {"code": "player_not_found"})
+
+
+def test_поставщик_недоступен(api, vendor):
+    vendor.down = True
+    r = api.post("/orders", json=order_body(create_user(api)))
+    assert (r.status_code, r.json()) == (503, {"code": "supplier_unavailable"})
+
+
+def test_товара_нет(api, vendor):
+    vendor.available["SA100"] = False
+    r = api.post("/orders", json=order_body(create_user(api)))
+    assert (r.status_code, r.json()) == (409, {"code": "cannot_sell"})
+
+
+def test_нет_заказа(api):
+    r = api.get("/orders/нет-такого")
+    assert (r.status_code, r.json()) == (404, {"code": "not_found"})
+
+
+def test_нет_покупателя_бонусы(api):
+    r = api.get("/users/нет-такого/bonuses")
+    assert (r.status_code, r.json()) == (404, {"code": "not_found"})
+
+
+def test_промокод_не_найден_и_закончился(api):
+    r = api.post("/orders", json=order_body(create_user(api), promo="NOPE"))
+    assert (r.status_code, r.json()) == (422, {"code": "promo_invalid"})
+    api.post("/orders", json=order_body(create_user(api), promo="LAST"))
+    r = api.post("/orders", json=order_body(create_user(api), promo="LAST"))
+    assert (r.status_code, r.json()) == (409, {"code": "promo_used"})
+
+
+def test_бонусы_отказы(api):
+    u = create_user(api, bonuses=300)
+    r = api.post("/orders", json=order_body(u, pay_bonuses=301))
+    assert (r.status_code, r.json()) == (422, {"code": "not_enough_bonuses"})
+    r = api.post("/orders", json=order_body(None, pay_bonuses=1))
+    assert (r.status_code, r.json()) == (422, {"code": "not_enough_bonuses"})
+    r = api.post("/orders", json=order_body(u, pay_bonuses=300))
+    assert (r.status_code, r.json()) == (422, {"code": "too_many_bonuses"})
+    assert api.get(f"/users/{u}/bonuses").json() == {"available": 300}
+
+
+def test_плохая_подпись_вебхука(api):
+    assert api.post("/webhooks/pay", json={}).status_code == 401
+    assert api.post("/webhooks/pay", json={}).json() == {"code": "bad_signature"}
+    r = api.post("/webhooks/supplier", json={})
+    assert (r.status_code, r.json()) == (401, {"code": "bad_signature"})
+
+
+def test_в_ответе_об_ошибке_только_code(api):
+    for r in (api.post("/orders", json=order_body(create_user(api), pack="sa-999")),
+              api.get("/orders/нет-такого")):
+        assert list(r.json()) == ["code"]
 
 
 def test_нет_обязательного_поля_сейчас_500(api):
@@ -64,9 +142,9 @@ def test_нет_обязательного_поля_сейчас_500(api):
     assert r.status_code == 500
 
 
-def test_неверное_количество_сейчас_400(api):
-    r = api.post("/orders", json=order_body(create_user(api), qty=11))
-    assert (r.status_code, r.json()) == (400, {"error": "неверное количество"})
+def test_нестроковое_количество_сейчас_500(api):
+    r = api.post("/orders", json=order_body(create_user(api), qty="два"))
+    assert r.status_code == 500
 
 
 def test_мусор_в_id_игрока_и_лишние_поля_сейчас_проходят(api):
@@ -82,39 +160,6 @@ def test_отрицательные_бонусы_сейчас_начисляют
     r = api.post("/orders", json=order_body(u, pay_bonuses=-5))
     assert r.status_code == 201
     assert api.get(f"/users/{u}/bonuses").json() == {"available": 5}
-
-
-def test_покупатель_не_найден_сейчас_400(api):
-    r = api.post("/orders", json=order_body("нет-такого"))
-    assert (r.status_code, r.json()) == (400, {"error": "покупатель не найден"})
-
-
-def test_игрок_не_найден_сейчас_400(api):
-    r = api.post("/orders", json=order_body(create_user(api), fields={"player_id": "40412345"}))
-    assert (r.status_code, r.json()) == (400, {"error": "игрок не найден"})
-
-
-def test_поставщик_недоступен_сейчас_400(api, vendor):
-    vendor.down = True
-    r = api.post("/orders", json=order_body(create_user(api)))
-    assert (r.status_code, r.json()) == (400, {"error": "поставщик недоступен"})
-
-
-def test_товара_нет_сейчас_400(api, vendor):
-    vendor.available["SA100"] = False
-    r = api.post("/orders", json=order_body(create_user(api)))
-    assert (r.status_code, r.json()) == (400, {"error": "товар сейчас нельзя купить"})
-
-
-def test_нет_заказа_сейчас_404_текстом(api):
-    r = api.get("/orders/нет-такого")
-    assert (r.status_code, r.json()) == (404, {"error": "заказ не найден"})
-
-
-def test_промокод_закончился_сейчас_400(api):
-    api.post("/orders", json=order_body(create_user(api), promo="LAST"))
-    r = api.post("/orders", json=order_body(create_user(api), promo="LAST"))
-    assert (r.status_code, r.json()) == (400, {"error": "промокод уже использован"})
 
 
 def test_делёж_старого_заказа_пересчитывается_сейчас_при_смене_пригласившего(api):

@@ -135,31 +135,38 @@ def test_в_ответе_об_ошибке_только_code(api):
         assert list(r.json()) == ["code"]
 
 
-def test_нет_обязательного_поля_сейчас_500(api):
-    body = order_body(create_user(api))
-    del body["game"]
-    r = api.post("/orders", json=body)
-    assert r.status_code == 500
-
-
-def test_нестроковое_количество_сейчас_500(api):
-    r = api.post("/orders", json=order_body(create_user(api), qty="два"))
-    assert r.status_code == 500
-
-
-def test_мусор_в_id_игрока_и_лишние_поля_сейчас_проходят(api):
-    r = api.post("/orders", json=order_body(create_user(api), fields={"player_id": "1234567abc"}))
-    assert r.status_code == 201
-    r = api.post("/orders", json=order_body(
-        create_user(api), fields={"player_id": "71234567", "server": "eu"}))
-    assert r.status_code == 201
-
-
-def test_отрицательные_бонусы_сейчас_начисляются(api):
+def test_неверное_тело_это_422_bad_request(api):
     u = create_user(api)
-    r = api.post("/orders", json=order_body(u, pay_bonuses=-5))
-    assert r.status_code == 201
-    assert api.get(f"/users/{u}/bonuses").json() == {"available": 5}
+    body = order_body(u)
+    for change in ({"qty": 0}, {"qty": 11}, {"qty": "два"}, {"qty": 1.5}, {"pay_bonuses": -5},
+                   {"pay_bonuses": "много"}, {"fields": None}, {"fields": "71234567"}, {"game": None}):
+        r = api.post("/orders", json={**body, **change})
+        assert (r.status_code, r.json()) == (422, {"code": "bad_request"}), change
+    for key in ("game", "pack", "qty", "fields"):
+        r = api.post("/orders", json={k: v for k, v in body.items() if k != key})
+        assert (r.status_code, r.json()) == (422, {"code": "bad_request"}), key
+    r = api.post("/orders", json=[1, 2, 3])
+    assert (r.status_code, r.json()) == (422, {"code": "bad_request"})
+    assert api.get(f"/users/{u}/bonuses").json() == {"available": 0}
+
+
+def test_поля_игры_строго_проверяются(api):
+    u = create_user(api)
+    nova = {"player_id": "71234567", "server": "eu"}
+    for fields in ({}, {"player_id": "1234567abc"}, {"player_id": 71234567},
+                   {"player_id": "71234567", "server": "eu"}):
+        r = api.post("/orders", json=order_body(u, fields=fields))
+        assert (r.status_code, r.json()) == (422, {"code": "bad_fields"}), fields
+    for fields in ({"player_id": "71234567"}, {**nova, "server": "mars"}):
+        r = api.post("/orders", json=order_body(u, game="nova-legends", pack="nl-60", fields=fields))
+        assert (r.status_code, r.json()) == (422, {"code": "bad_fields"}), fields
+
+
+def test_неизвестная_игра_или_чужой_товар(api):
+    u = create_user(api)
+    for game, pack in (("chess", "sa-100"), ("star-arena", "sa-999"), ("nova-legends", "sa-100")):
+        r = api.post("/orders", json=order_body(u, game=game, pack=pack))
+        assert (r.status_code, r.json()) == (422, {"code": "unknown_pack"}), (game, pack)
 
 
 def test_делёж_старого_заказа_пересчитывается_сейчас_при_смене_пригласившего(api):

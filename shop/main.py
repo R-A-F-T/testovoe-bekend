@@ -1,7 +1,6 @@
 """Магазин игровой валюты."""
 import json
 import os
-import re
 import time
 import uuid
 from datetime import timedelta, timezone
@@ -9,10 +8,12 @@ from datetime import timedelta, timezone
 import httpx
 import psycopg
 from fastapi import Depends, FastAPI, Query, Request
-from fastapi.responses import JSONResponse
 
 from errors import ApiError, register_error_handlers
 from helpers import check_sign, get_cashback, get_clan, get_referral, money
+from schemas import (BonusesOut, GameOut, OkOut, OrderIn, OrderOut, OrdersPageOut, SalesRowOut,
+                     SplitOut, UserIn, UserOut)
+from validation import validate_game_fields
 
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/shop")
 VENDOR = os.getenv("VENDOR_URL", "http://127.0.0.1:9000")
@@ -52,6 +53,7 @@ PACKS = {
     "nl-60": ["nova-legends", "NL60", 195.0],
     "nl-10": ["nova-legends", "NL10", 40.5],
 }
+GAME_BY_SLUG = {game["slug"]: game for game in GAMES}
 
 
 def connect():
@@ -82,66 +84,51 @@ def startup():
     con.close()
 
 
-@app.get("/games")
+@app.get("/games", response_model=list[GameOut], response_model_exclude_none=True)
 def games():
     return GAMES
 
 
-@app.put("/users/{user_id}")
-def put_user(user_id: str, body: dict):
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select id from users where id = %s", (user_id,))
-    if cur.fetchone():
-        cur.execute("update users set referrer_id = %s, clan_inviter_id = %s where id = %s",
-                    (body.get("referrer_id"), body.get("clan_inviter_id"), user_id))
-    else:
-        cur.execute("insert into users (id, referrer_id, clan_inviter_id) values (%s, %s, %s)",
-                    (user_id, body.get("referrer_id"), body.get("clan_inviter_id")))
-    con.commit()
-    con.close()
-    return {"id": user_id}
+@app.put("/users/{user_id}", response_model=UserOut)
+def put_user(user_id: str, body: UserIn):
+    with connect() as con:
+        cur = con.cursor()
+        cur.execute("select id from users where id = %s", (user_id,))
+        if cur.fetchone():
+            cur.execute("update users set referrer_id = %s, clan_inviter_id = %s where id = %s",
+                        (body.referrer_id, body.clan_inviter_id, user_id))
+        else:
+            cur.execute("insert into users (id, referrer_id, clan_inviter_id) values (%s, %s, %s)",
+                        (user_id, body.referrer_id, body.clan_inviter_id))
+    return UserOut(id=user_id)
 
 
-@app.get("/users/{user_id}/bonuses")
+@app.get("/users/{user_id}/bonuses", response_model=BonusesOut)
 def get_bonuses(user_id: str):
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select balance from users where id = %s", (user_id,))
-    row = cur.fetchone()
-    con.close()
+    with connect() as con:
+        cur = con.cursor()
+        cur.execute("select balance from users where id = %s", (user_id,))
+        row = cur.fetchone()
     if not row:
-        con.close()
         raise ApiError(404, "not_found")
-    return {"available": row[0]}
+    return BonusesOut(available=row[0])
 
 
-@app.post("/orders")
-def create_order(body: dict):
-    user_id = body.get("user_id")
-    game = body["game"]
-    pack = body["pack"]
-    qty = body["qty"]
-    fields = body["fields"]
-    promo = body.get("promo")
-    pay_bonuses = body.get("pay_bonuses") or 0
+@app.post("/orders", response_model=OrderOut, status_code=201)
+def create_order(body: OrderIn):
+    user_id = body.user_id
+    game = body.game
+    pack = body.pack
+    qty = body.qty
+    fields = body.fields
+    promo = body.promo
+    pay_bonuses = body.pay_bonuses
 
     if pack not in PACKS or PACKS[pack][0] != game:
         raise ApiError(422, "unknown_pack")
-    if qty < 1 or qty > 10:
-        raise ApiError(422, "bad_request")
     sku = PACKS[pack][1]
     price = PACKS[pack][2]
-
-    # проверяем поля
-    if game == "star-arena":
-        if not re.match("[0-9]{6,12}", str(fields.get("player_id"))):
-            raise ApiError(422, "bad_fields")
-    elif game == "nova-legends":
-        if not re.match("[0-9]{6,12}", str(fields.get("player_id"))):
-            raise ApiError(422, "bad_fields")
-        if fields.get("server") not in ["eu", "asia"]:
-            raise ApiError(422, "bad_fields")
+    validate_game_fields(fields, GAME_BY_SLUG[game])
 
     with connect() as con:
         cur = con.cursor()
@@ -219,23 +206,21 @@ def create_order(body: dict):
             cur.execute("update promos set used = used + 1 where code = %s", (promo,))
         if pay_bonuses:
             cur.execute("update users set balance = balance - %s where id = %s", (pay_bonuses, user_id))
-    return JSONResponse(order_json(order_id), 201)
+    return order_json(order_id)
 
 
-def order_json(order_id):
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select id, user_id, game, pack, qty, nickname, status, price, cost, promo, promo_percent, "
-                "total, pay_bonuses, pay_amount, delivered, pay_url from orders where id = %s", (order_id,))
-    o = cur.fetchone()
-    if not o:
-        con.close()
-        return None
-    user = None
-    if o[1]:
-        cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (o[1],))
-        user = cur.fetchone()
-    con.close()
+def order_json(order_id) -> OrderOut | None:
+    with connect() as con:
+        cur = con.cursor()
+        cur.execute("select id, user_id, game, pack, qty, nickname, status, price, cost, promo, promo_percent, "
+                    "total, pay_bonuses, pay_amount, delivered, pay_url from orders where id = %s", (order_id,))
+        o = cur.fetchone()
+        if not o:
+            return None
+        user = None
+        if o[1]:
+            cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (o[1],))
+            user = cur.fetchone()
     markup = (o[7] - o[8]) * o[4]
     clan = 0
     if user and user[2]:
@@ -252,22 +237,21 @@ def order_json(order_id):
     if o[9]:
         discount = round((base - cashback - referral) * o[10] / 100, 2)
     shop = base - cashback - referral - discount
-    return {
-        "id": o[0],
-        "status": o[6],
-        "nickname": o[5],
-        "qty": o[4],
-        "delivered": o[14],
-        "total": money(o[11]),
-        "pay_bonuses": o[12],
-        "pay_amount": money(o[13]),
-        "pay_url": o[15],
-        "split": {"clan": clan, "cashback": cashback, "referral": referral,
-                  "discount": money(discount), "shop": money(shop)},
-    }
+    return OrderOut(
+        id=o[0],
+        status=o[6],
+        nickname=o[5],
+        qty=o[4],
+        delivered=o[14],
+        total=money(o[11]),
+        pay_bonuses=o[12],
+        pay_amount=money(o[13]),
+        pay_url=o[15],
+        split=SplitOut(clan=clan, cashback=cashback, referral=referral, discount=money(discount), shop=money(shop)),
+    )
 
 
-@app.get("/orders/{order_id}")
+@app.get("/orders/{order_id}", response_model=OrderOut)
 def get_order(order_id: str):
     o = order_json(order_id)
     if not o:
@@ -275,20 +259,19 @@ def get_order(order_id: str):
     return o
 
 
-@app.get("/users/{user_id}/orders")
+@app.get("/users/{user_id}/orders", response_model=OrdersPageOut)
 def user_orders(user_id: str, page: int = 1, per_page: int = 20):
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select id, created_at from orders where user_id = '%s'" % user_id)
-    rows = cur.fetchall()
-    con.close()
+    with connect() as con:
+        cur = con.cursor()
+        cur.execute("select id, created_at from orders where user_id = '%s'" % user_id)
+        rows = cur.fetchall()
     rows.sort(key=lambda r: (r[1], r[0]), reverse=True)
     items = [order_json(r[0]) for r in rows]
     start = (page - 1) * per_page
-    return {"total": len(items), "page": page, "items": items[start:start + per_page]}
+    return OrdersPageOut(total=len(items), page=page, items=items[start:start + per_page])
 
 
-@app.get("/orders")
+@app.get("/orders", response_model=list[OrderOut])
 def find_orders(player_id: str):
     # для поддержки: заказы по ID игрока
     con = connect()
@@ -303,14 +286,13 @@ def find_orders(player_id: str):
     return [order_json(r[0]) for r in found[:50]]
 
 
-@app.get("/reports/sales")
+@app.get("/reports/sales", response_model=list[SalesRowOut])
 def sales_report(date_from: str = Query(alias="from"), date_to: str = Query(alias="to")):
     # продажи по дням и играм, дни по Москве
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select game, status, total, delivered, created_at from orders")
-    rows = cur.fetchall()
-    con.close()
+    with connect() as con:
+        cur = con.cursor()
+        cur.execute("select game, status, total, delivered, created_at from orders")
+        rows = cur.fetchall()
     msk = timezone(timedelta(hours=3))
     res = {}
     for r in rows:
@@ -326,11 +308,12 @@ def sales_report(date_from: str = Query(alias="from"), date_to: str = Query(alia
         res[(day, r[0])][2] += r[2]
     out = []
     for k in sorted(res):
-        out.append({"date": k[0], "game": k[1], "orders": res[k][0], "delivered": res[k][1], "revenue": money(res[k][2])})
+        out.append(SalesRowOut(date=k[0], game=k[1], orders=res[k][0], delivered=res[k][1],
+                               revenue=money(res[k][2])))
     return out
 
 
-@app.post("/webhooks/pay")
+@app.post("/webhooks/pay", response_model=OkOut)
 def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
     if not check_sign(raw, request.headers.get("X-Signature"), "PAY_WEBHOOK_SECRET"):
         raise ApiError(401, "bad_signature")
@@ -345,7 +328,7 @@ def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
         raise ApiError(404, "not_found")
     if o[6] != "awaiting_payment":
         con.close()
-        return {"ok": True}
+        return OkOut(ok=True)
     order_id = o[0]
     qty = o[4]
     sku = PACKS[o[3]][1]
@@ -411,23 +394,23 @@ def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
                 (new_status, delivered, event["payment_id"], order_id))
     con.commit()
     con.close()
-    return {"ok": True}
+    return OkOut(ok=True)
 
 
-@app.post("/webhooks/supplier")
+@app.post("/webhooks/supplier", response_model=OkOut)
 def supplier_webhook(request: Request, raw: bytes = Depends(raw_body)):
     if not check_sign(raw, request.headers.get("X-Signature"), "SUPPLIER_WEBHOOK_SECRET"):
         raise ApiError(401, "bad_signature")
     # статус закупа узнаём сами, см. pay_webhook
-    return {"ok": True}
+    return OkOut(ok=True)
 
 
 if os.getenv("TEST_MODE") == "1":
-    @app.post("/test/bonuses")
+    @app.post("/test/bonuses", response_model=OkOut)
     def test_bonuses(body: dict):
         con = connect()
         cur = con.cursor()
         cur.execute("update users set balance = balance + %s where id = %s", (body["amount"], body["user_id"]))
         con.commit()
         con.close()
-        return {"ok": True}
+        return OkOut(ok=True)

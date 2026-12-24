@@ -170,6 +170,35 @@ def _statistics(con, context):
         con.execute(f"analyze {table}")
 
 
+def _fulfillment_tables(con, context):
+    con.execute("""create table if not exists order_units (
+        id bigserial primary key,
+        order_id text not null references orders(id) on delete cascade,
+        unit_index int not null check (unit_index >= 0),
+        status text not null default 'new'
+            check (status in ('new', 'submitting', 'pending', 'completed', 'failed')),
+        supplier_order_id text unique,
+        attempts int not null default 0 check (attempts >= 0),
+        next_attempt_at timestamptz not null default now(),
+        lease_owner text,
+        lease_until timestamptz,
+        error text,
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now(),
+        unique (order_id, unit_index))""")
+    con.execute("""create table if not exists supplier_events (
+        event_id text primary key,
+        supplier_order_id text not null,
+        client_ref text,
+        status text not null,
+        received_at timestamptz not null default now(),
+        processed_at timestamptz)""")
+    con.execute("create index if not exists order_units_due_idx on order_units (next_attempt_at, id) "
+                "where status in ('new', 'submitting', 'pending')")
+    con.execute("create index if not exists supplier_events_unprocessed_idx "
+                "on supplier_events (supplier_order_id) where processed_at is null")
+
+
 MIGRATIONS = (
     (1, "core_tables", _core_tables),
     (2, "payment_tables", _payment_tables),
@@ -179,6 +208,7 @@ MIGRATIONS = (
     (6, "constraints", _constraints),
     (7, "indexes", _indexes),
     (8, "statistics", _statistics),
+    (9, "fulfillment_tables", _fulfillment_tables),
 )
 
 

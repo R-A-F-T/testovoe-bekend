@@ -82,6 +82,66 @@ class Repository:
         row = self.con.execute("select balance from users where id = %s", (user_id,)).fetchone()
         return None if not row else row[0]
 
+    def user_exists(self, user_id):
+        return self.con.execute("select exists(select 1 from users where id = %s)", (user_id,)).fetchone()[0]
+
+    def lock_user(self, user_id):
+        return self.con.execute("select id from users where id = %s for update", (user_id,)).fetchone()
+
+    def available_bonus(self, user_id, now):
+        row = self.con.execute(
+            "select coalesce(sum(remaining), 0) from bonus_lots "
+            "where user_id = %s and remaining > 0 and (expires_at is null or expires_at > %s)",
+            (user_id, now)).fetchone()
+        return row[0]
+
+    def burning_bonuses(self, user_id, now):
+        return self.con.execute(
+            "select expires_at, sum(remaining) from bonus_lots "
+            "where user_id = %s and remaining > 0 and expires_at is not null and expires_at > %s "
+            "group by expires_at order by expires_at", (user_id, now)).fetchall()
+
+    def pending_bonuses(self, user_id):
+        return self.con.execute(
+            "select coalesce(sum("
+            "case when o.user_id = %s then o.split_cashback else 0 end + "
+            "case when u.referrer_id = %s then o.split_referral else 0 end + "
+            "case when u.clan_inviter_id = %s then o.split_clan else 0 end), 0) "
+            "from orders o join users u on u.id = o.user_id "
+            "where o.status = 'processing'", (user_id, user_id, user_id)).fetchone()[0]
+
+    def spendable_lots(self, user_id, now):
+        return self.con.execute(
+            "select id, remaining, expires_at from bonus_lots "
+            "where user_id = %s and remaining > 0 and (expires_at is null or expires_at > %s) "
+            "order by expires_at nulls last, id for update", (user_id, now)).fetchall()
+
+    def consume_lot(self, lot_id, amount):
+        self.con.execute("update bonus_lots set remaining = remaining - %s where id = %s and remaining >= %s",
+                         (amount, lot_id, amount))
+
+    def insert_order_bonus_spend(self, order_id, lot_id, amount, expires_at):
+        self.con.execute(
+            "insert into order_bonus_spends (order_id, lot_id, amount, expires_at) values (%s, %s, %s, %s)",
+            (order_id, lot_id, amount, expires_at))
+
+    def insert_bonus_lot(self, user_id, amount, expires_at, reason, order_id, now):
+        return self.con.execute(
+            "insert into bonus_lots (user_id, amount, remaining, expires_at, reason, order_id, created_at) "
+            "values (%s, %s, %s, %s, %s, %s, %s) returning id",
+            (user_id, amount, amount, expires_at, reason, order_id, now)).fetchone()[0]
+
+    def insert_bonus_ledger(self, user_id, amount, reason, order_id, lot_id, expires_at, now):
+        self.con.execute(
+            "insert into bonus_ledger (user_id, amount, reason, order_id, lot_id, expires_at, created_at) "
+            "values (%s, %s, %s, %s, %s, %s, %s)",
+            (user_id, amount, reason, order_id, lot_id, expires_at, now))
+
+    def order_bonus_spends(self, order_id):
+        return self.con.execute(
+            "select lot_id, amount, expires_at from order_bonus_spends where order_id = %s order by id",
+            (order_id,)).fetchall()
+
     def get_user_order_context(self, user_id):
         return self.con.execute(
             "select id, referrer_id, clan_inviter_id, balance from users where id = %s", (user_id,)
@@ -127,6 +187,13 @@ class Repository:
             (order_id, user_id, game, pack, qty, Jsonb(fields), nickname, "awaiting_payment", price, cost,
              promo, promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url,
              split.clan, split.cashback, split.referral, split.discount, split.shop, sku, created_at))
+
+    def update_order_invoice(self, order_id, invoice_id, pay_url):
+        self.con.execute("update orders set invoice_id = %s, pay_url = %s where id = %s",
+                         (invoice_id, pay_url, order_id))
+
+    def delete_order(self, order_id):
+        self.con.execute("delete from orders where id = %s", (order_id,))
 
     def get_order_row(self, order_id):
         return self.con.execute(
@@ -310,7 +377,11 @@ class Repository:
             return False
         self.con.execute("update orders set status = 'expired' where id = %s and status = 'awaiting_payment'",
                          (order_id,))
-        self.restore_order_resources(row[1], row[2], row[3])
+        from bonuses import BonusService
+        if row[3] and row[1]:
+            BonusService(None).restore_order_bonuses(self, order_id, row[1], row[3])
+        if row[2]:
+            self.restore_promo(row[2])
         return True
 
     def due_order_ids(self, cutoff):

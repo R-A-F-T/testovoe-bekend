@@ -15,7 +15,7 @@ def test_схема_получает_типы_ограничения_и_верс
         assert columns == {"fields": "jsonb", "price": "numeric", "cost": "numeric",
                            "total": "numeric", "pay_amount": "numeric"}
         versions = con.execute("select version from schema_migrations order by version").fetchall()
-        assert [row[0] for row in versions] == list(range(1, 10))
+        assert [row[0] for row in versions] == list(range(1, 11))
     with pytest.raises(psycopg.errors.CheckViolation):
         with psycopg.connect(database_url) as con:
             con.execute("update orders set status = 'broken' where id = %s", (o["id"],))

@@ -12,6 +12,7 @@ from fastapi import Depends, FastAPI, Query, Request
 
 from config import ConfigError, DEFAULT_SHOP_FILE, load_config
 from db import Database
+from bonuses import BonusService
 from errors import ApiError, register_error_handlers
 from helpers import check_sign, money
 from migrations import apply_migrations
@@ -37,6 +38,7 @@ except ConfigError as exc:
 app = FastAPI()
 register_error_handlers(app)
 DB = Database(DB_URL)
+BONUSES = BonusService(DB)
 
 
 async def raw_body(request: Request):
@@ -71,11 +73,8 @@ def put_user(user_id: str, body: UserIn):
 
 @app.get("/users/{user_id}/bonuses", response_model=BonusesOut)
 def get_bonuses(user_id: str):
-    with repository(DB) as tx:
-        balance = tx.get_balance(user_id)
-    if balance is None:
-        raise ApiError(404, "not_found")
-    return BonusesOut(available=balance)
+    available, pending, burning = BONUSES.summary(user_id)
+    return BonusesOut(available=available, pending=pending, burning=burning)
 
 
 @app.post("/orders", response_model=OrderOut, status_code=201)
@@ -96,66 +95,82 @@ def create_order(body: OrderIn):
     validate_game_fields(fields, {"fields": SETTINGS.game_fields(game)})
 
     with repository(DB) as tx:
-        user = None
-        if user_id:
-            user = tx.get_user_order_context(user_id)
-            if not user:
-                raise ApiError(422, "unknown_user")
+        user = tx.get_user_order_context(user_id) if user_id else None
+        if user_id and not user:
+            raise ApiError(422, "unknown_user")
         if pay_bonuses:
-            if not user or user[3] < pay_bonuses:
+            if not user_id:
                 raise ApiError(422, "not_enough_bonuses")
-
-        promo_percent = 0
+            BONUSES.check_available(tx, user_id, pay_bonuses)
         if promo:
             p = tx.get_promo(promo)
             if not p:
                 raise ApiError(422, "promo_invalid")
             if p[2] >= p[1]:
                 raise ApiError(409, "promo_used")
-            promo_percent = p[0]
 
-        try:
-            r = httpx.get(VENDOR + "/v1/packs", headers={"X-Api-Key": KEY}, timeout=10)
-            cost = None
-            available = False
-            for p in r.json():
-                if p["sku"] == sku:
-                    cost = Decimal(str(p["cost"]))
-                    available = p["available"]
-            r = httpx.post(VENDOR + "/v1/players/check", json={"sku": sku, "fields": fields},
-                           headers={"X-Api-Key": KEY}, timeout=10)
-        except Exception:
-            raise ApiError(503, "supplier_unavailable")
-        if r.status_code == 404:
-            raise ApiError(422, "player_not_found")
-        if r.status_code != 200:
-            raise ApiError(503, "supplier_unavailable")
-        nickname = r.json()["nickname"]
-        if not available or cost >= price:
-            raise ApiError(409, "cannot_sell")
+    try:
+        r = httpx.get(VENDOR + "/v1/packs", headers={"X-Api-Key": KEY}, timeout=10)
+        cost = None
+        available = False
+        for p in r.json():
+            if p["sku"] == sku:
+                cost = Decimal(str(p["cost"]))
+                available = p["available"]
+        r = httpx.post(VENDOR + "/v1/players/check", json={"sku": sku, "fields": fields},
+                       headers={"X-Api-Key": KEY}, timeout=10)
+    except Exception:
+        raise ApiError(503, "supplier_unavailable")
+    if r.status_code == 404:
+        raise ApiError(422, "player_not_found")
+    if r.status_code != 200:
+        raise ApiError(503, "supplier_unavailable")
+    nickname = r.json()["nickname"]
+    if not available or cost >= price:
+        raise ApiError(409, "cannot_sell")
 
+    order_id = str(uuid.uuid4())
+    with repository(DB) as tx:
+        user = tx.get_user_order_context(user_id) if user_id else None
+        if user_id and not user:
+            raise ApiError(422, "unknown_user")
+        if pay_bonuses:
+            BONUSES.check_available(tx, user_id, pay_bonuses)
+        promo_percent = 0
         if promo:
             claimed = tx.claim_promo(promo)
             if not claimed:
                 raise ApiError(409, "promo_used")
             promo_percent = claimed[0]
-
         split = split_for_order(SETTINGS, game, pack, price, cost, qty, promo_percent, user)
         total = price * qty - split.discount
         pay_amount = total - pay_bonuses
         if pay_amount <= 0:
+            tx.restore_promo(promo)
             raise ApiError(422, "too_many_bonuses")
-
-        order_id = str(uuid.uuid4())
+        if pay_bonuses:
+            tx.lock_user(user_id)
+        created_at = tx.now()
+        tx.insert_order(order_id, user_id, game, pack, qty, fields, nickname, price, cost,
+                        promo, promo_percent, total, pay_bonuses, pay_amount, None,
+                        None, split, sku, created_at)
+        if pay_bonuses:
+            BONUSES.spend(tx, user_id, pay_bonuses, order_id)
+    try:
         r = httpx.post(VENDOR + "/pay/invoices", json={"order_id": order_id, "amount": money(pay_amount)},
                        headers={"Idempotency-Key": order_id}, timeout=10)
         invoice = r.json()
-        created_at = tx.now()
-        tx.insert_order(order_id, user_id, game, pack, qty, fields, nickname, price, cost,
-                        promo, promo_percent, total, pay_bonuses, pay_amount, invoice["id"],
-                        invoice["url"], split, sku, created_at)
-        if pay_bonuses:
-            tx.deduct_balance(user_id, pay_bonuses)
+        with repository(DB) as tx2:
+            tx2.update_order_invoice(order_id, invoice["id"], invoice["url"])
+    except Exception:
+        with repository(DB) as tx2:
+            tx2.lock_order(order_id)
+            if pay_bonuses and user_id:
+                BONUSES.restore_order_bonuses(tx2, order_id, user_id, pay_bonuses)
+            if promo:
+                tx2.restore_promo(promo)
+            tx2.delete_order(order_id)
+        raise ApiError(503, "supplier_unavailable")
     return order_json(order_id)
 
 
@@ -309,21 +324,17 @@ def close_order_if_ready(tx, order_id):
     else:
         new_status = "cancelled"
     if delivered > 0 and user_id:
-        user = tx.get_user_relations(user_id)
-        if user:
-            if user[2] and cl:
-                tx.add_balance(user[2], cl * delivered // qty)
-            if cb:
-                tx.add_balance(user[0], cb * delivered // qty)
-            if user[1] and rf:
-                tx.add_balance(user[1], rf * delivered // qty)
+        BONUSES.credit_order_split(tx, o, delivered)
     if delivered < qty:
         paid = Decimal(str(pay_amount)).quantize(Decimal("0.01"))
         back = (paid * delivered / qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         if payment_id:
             tx.queue_refund(order_id, payment_id, paid - back, now)
     if delivered == 0:
-        tx.restore_order_resources(user_id, promo, pay_bonuses)
+        if promo:
+            tx.restore_promo(promo)
+        if pay_bonuses and user_id:
+            BONUSES.restore_order_bonuses(tx, order_id, user_id, pay_bonuses)
     tx.finish_order(order_id, new_status, delivered)
 
 
@@ -545,8 +556,14 @@ def supplier_webhook(request: Request, raw: bytes = Depends(raw_body)):
 if os.getenv("TEST_MODE") == "1":
     @app.post("/test/bonuses", response_model=OkOut)
     def test_bonuses(body: dict):
-        with repository(DB) as tx:
-            tx.add_balance(body["user_id"], body["amount"])
+        expires_in_days = body.get("expires_in_days")
+        expires_at = None
+        if expires_in_days is not None:
+            if isinstance(expires_in_days, bool) or not isinstance(expires_in_days, (int, float)) or expires_in_days < 0:
+                raise ApiError(422, "bad_request")
+            with repository(DB) as tx:
+                expires_at = tx.now() + timedelta(days=expires_in_days)
+        BONUSES.grant(body["user_id"], body["amount"], expires_at)
         return OkOut(ok=True)
 
     @app.post("/test/advance", response_model=OkOut)

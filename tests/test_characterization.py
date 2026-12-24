@@ -143,7 +143,7 @@ def test_бонусы_отказы(api):
     assert (r.status_code, r.json()) == (422, {"code": "not_enough_bonuses"})
     r = api.post("/orders", json=order_body(u, pay_bonuses=300))
     assert (r.status_code, r.json()) == (422, {"code": "too_many_bonuses"})
-    assert api.get(f"/users/{u}/bonuses").json() == {"available": 300}
+    assert api.get(f"/users/{u}/bonuses").json() == {"available": 300, "pending": 0, "burning": []}
 
 
 def test_плохая_подпись_вебхука(api):
@@ -171,7 +171,7 @@ def test_неверное_тело_это_422_bad_request(api):
         assert (r.status_code, r.json()) == (422, {"code": "bad_request"}), key
     r = api.post("/orders", json=[1, 2, 3])
     assert (r.status_code, r.json()) == (422, {"code": "bad_request"})
-    assert api.get(f"/users/{u}/bonuses").json() == {"available": 0}
+    assert api.get(f"/users/{u}/bonuses").json() == {"available": 0, "pending": 0, "burning": []}
 
 
 def test_поля_игры_строго_проверяются(api):

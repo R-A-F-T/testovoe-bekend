@@ -205,6 +205,47 @@ def _fulfillment_tables(con, context):
         "on conflict (order_id, unit_index) do nothing")
 
 
+def _bonus_ledger(con, context):
+    con.execute("""create table if not exists bonus_lots (
+        id bigserial primary key,
+        user_id text not null references users(id) on delete cascade,
+        amount int not null check (amount > 0),
+        remaining int not null check (remaining >= 0 and remaining <= amount),
+        expires_at timestamptz,
+        reason text not null,
+        order_id text,
+        created_at timestamptz not null default now())""")
+    con.execute("""create table if not exists bonus_ledger (
+        id bigserial primary key,
+        user_id text not null references users(id) on delete cascade,
+        amount int not null,
+        reason text not null,
+        order_id text,
+        lot_id bigint references bonus_lots(id) on delete set null,
+        expires_at timestamptz,
+        created_at timestamptz not null default now())""")
+    con.execute("""create table if not exists order_bonus_spends (
+        id bigserial primary key,
+        order_id text not null references orders(id) on delete cascade,
+        lot_id bigint not null references bonus_lots(id) on delete restrict,
+        amount int not null check (amount > 0),
+        expires_at timestamptz)""")
+    con.execute("create index if not exists bonus_lots_user_idx on bonus_lots (user_id, expires_at nulls last, id) "
+                "where remaining > 0")
+    con.execute("create index if not exists bonus_ledger_user_idx on bonus_ledger (user_id, id desc)")
+    con.execute("create index if not exists order_bonus_spends_order_idx on order_bonus_spends (order_id, id)")
+    con.execute("""insert into bonus_lots (user_id, amount, remaining, expires_at, reason, order_id, created_at)
+        select u.id, u.balance, u.balance, null, 'legacy', null, now()
+        from users u
+        where u.balance > 0
+          and not exists (select 1 from bonus_lots l where l.user_id = u.id and l.reason = 'legacy')""")
+    con.execute("""insert into bonus_ledger (user_id, amount, reason, order_id, lot_id, expires_at, created_at)
+        select l.user_id, l.amount, 'legacy', null, l.id, null, l.created_at
+        from bonus_lots l
+        where l.reason = 'legacy'
+          and not exists (select 1 from bonus_ledger e where e.user_id = l.user_id and e.reason = 'legacy')""")
+
+
 MIGRATIONS = (
     (1, "core_tables", _core_tables),
     (2, "payment_tables", _payment_tables),
@@ -215,6 +256,7 @@ MIGRATIONS = (
     (7, "indexes", _indexes),
     (8, "statistics", _statistics),
     (9, "fulfillment_tables", _fulfillment_tables),
+    (10, "bonus_ledger", _bonus_ledger),
 )
 
 

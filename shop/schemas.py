@@ -30,8 +30,15 @@ class UserOut(BaseModel):
     id: str
 
 
+class BurningOut(BaseModel):
+    amount: int
+    expires_at: str
+
+
 class BonusesOut(BaseModel):
     available: int
+    pending: int
+    burning: list[BurningOut]
 
 
 class SplitOut(BaseModel):

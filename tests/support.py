@@ -100,6 +100,13 @@ class FakeHttpx:
         return self.vendor.post(url, **kwargs)
 
 
+def patch_httpx(monkeypatch, main_module, vendor):
+    fake = FakeHttpx(vendor)
+    monkeypatch.setattr(main_module, "httpx", fake)
+    import suppliers
+    monkeypatch.setattr(suppliers, "_httpx", fake)
+
+
 def create_user(api, user_id=None, referrer_id=None, clan_inviter_id=None, bonuses=0) -> str:
     user_id = user_id or f"u-{uuid.uuid4().hex[:8]}"
     r = api.put(f"/users/{user_id}", json={"referrer_id": referrer_id, "clan_inviter_id": clan_inviter_id})

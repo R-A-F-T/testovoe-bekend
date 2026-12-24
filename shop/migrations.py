@@ -193,6 +193,8 @@ def _fulfillment_tables(con, context):
         status text not null,
         received_at timestamptz not null default now(),
         processed_at timestamptz)""")
+    con.execute("""alter table orders
+        add column if not exists supplier text""")
     con.execute("create index if not exists order_units_due_idx on order_units (next_attempt_at, id) "
                 "where status in ('new', 'submitting', 'pending')")
     con.execute("""create index if not exists supplier_events_unprocessed_idx

@@ -3,12 +3,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 
-class ApiError(Exception):
-
-    def __init__(self, status: int, code: str):
-        super().__init__(code)
-        self.status = status
-        self.code = code
+from domain.errors import ApiError
 
 
 def register_error_handlers(app: FastAPI) -> None:

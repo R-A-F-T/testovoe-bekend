@@ -65,7 +65,7 @@ class BonusService:
             self.credit(repo, user_id, amount - restored, "order_cancel", order_id)
 
     def credit_order_split(self, repo, order, delivered):
-        user_id, qty, _, _, _, _, _, clan, cashback, referral = order
+        user_id, qty, _, _, _, _, _, clan, cashback, referral, *_ = order
         if delivered <= 0 or not user_id:
             return
         user = repo.get_user_relations(user_id)

@@ -10,15 +10,19 @@ from decimal import Decimal, ROUND_HALF_UP
 import httpx
 from fastapi import Depends, FastAPI, Query, Request
 
+from bonuses import BonusService
 from config import ConfigError, DEFAULT_SHOP_FILE, load_config
 from db import Database
-from bonuses import BonusService
-from errors import ApiError, register_error_handlers
+from domain.errors import ApiError
+from domain.orders import OrderRequest, close_order, prepare_order, price_order, refund_amount
+from domain.suppliers import SupplierError
+from errors import register_error_handlers
 from helpers import check_sign, money
 from migrations import apply_migrations
-from repository import repository, split_for_order
+from repository import repository
 from schemas import (BonusesOut, GameOut, OkOut, OrderIn, OrderOut, OrdersPageOut, SalesRowOut,
                      SplitOut, UserIn, UserOut)
+from suppliers import build_payment_client, build_suppliers
 from validation import validate_game_fields
 
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/shop")
@@ -39,6 +43,8 @@ app = FastAPI()
 register_error_handlers(app)
 DB = Database(DB_URL)
 BONUSES = BonusService(DB)
+SUPPLIERS = build_suppliers()
+PAYMENT = build_payment_client()
 
 
 async def raw_body(request: Request):
@@ -79,99 +85,58 @@ def get_bonuses(user_id: str):
 
 @app.post("/orders", response_model=OrderOut, status_code=201)
 def create_order(body: OrderIn):
-    user_id = body.user_id
-    game = body.game
-    pack = body.pack
-    qty = body.qty
-    fields = body.fields
-    promo = body.promo
-    pay_bonuses = body.pay_bonuses
-
-    pack_def = SETTINGS.find_pack(game, pack)
+    pack_def = SETTINGS.find_pack(body.game, body.pack)
     if pack_def is None:
         raise ApiError(422, "unknown_pack")
-    sku = pack_def.sku
-    price = pack_def.price
-    validate_game_fields(fields, {"fields": SETTINGS.game_fields(game)})
-
+    validate_game_fields(body.fields, {"fields": SETTINGS.game_fields(body.game)})
     with repository(DB) as tx:
-        user = tx.get_user_order_context(user_id) if user_id else None
-        if user_id and not user:
+        user = tx.get_user_order_context(body.user_id) if body.user_id else None
+        if body.user_id and not user:
             raise ApiError(422, "unknown_user")
-        if pay_bonuses:
-            if not user_id:
+        if body.pay_bonuses:
+            if not body.user_id:
                 raise ApiError(422, "not_enough_bonuses")
-            BONUSES.check_available(tx, user_id, pay_bonuses)
-        if promo:
-            p = tx.get_promo(promo)
-            if not p:
+            BONUSES.check_available(tx, body.user_id, body.pay_bonuses)
+        if body.promo:
+            promo = tx.get_promo(body.promo)
+            if not promo:
                 raise ApiError(422, "promo_invalid")
-            if p[2] >= p[1]:
+            if promo[2] >= promo[1]:
                 raise ApiError(409, "promo_used")
-
-    try:
-        r = httpx.get(VENDOR + "/v1/packs", headers={"X-Api-Key": KEY}, timeout=10)
-        cost = None
-        available = False
-        for p in r.json():
-            if p["sku"] == sku:
-                cost = Decimal(str(p["cost"]))
-                available = p["available"]
-        r = httpx.post(VENDOR + "/v1/players/check", json={"sku": sku, "fields": fields},
-                       headers={"X-Api-Key": KEY}, timeout=10)
-    except Exception:
-        raise ApiError(503, "supplier_unavailable")
-    if r.status_code == 404:
-        raise ApiError(422, "player_not_found")
-    if r.status_code != 200:
-        raise ApiError(503, "supplier_unavailable")
-    nickname = r.json()["nickname"]
-    if not available or cost >= price:
-        raise ApiError(409, "cannot_sell")
-
-    order_id = str(uuid.uuid4())
-    with repository(DB) as tx:
-        user = tx.get_user_order_context(user_id) if user_id else None
-        if user_id and not user:
-            raise ApiError(422, "unknown_user")
-        if pay_bonuses:
-            BONUSES.check_available(tx, user_id, pay_bonuses)
+        order_id = str(uuid.uuid4())
+        prepared = prepare_order(SETTINGS, SUPPLIERS, OrderRequest(
+            body.user_id, body.game, body.pack, body.qty, body.fields, body.promo, body.pay_bonuses),
+            user, order_id, tx.now())
         promo_percent = 0
-        if promo:
-            claimed = tx.claim_promo(promo)
+        if body.promo:
+            claimed = tx.claim_promo(body.promo)
             if not claimed:
                 raise ApiError(409, "promo_used")
             promo_percent = claimed[0]
-        split = split_for_order(SETTINGS, game, pack, price, cost, qty, promo_percent, user)
-        total = price * qty - split.discount
-        pay_amount = total - pay_bonuses
-        if pay_amount <= 0:
-            tx.restore_promo(promo)
-            raise ApiError(422, "too_many_bonuses")
-        if pay_bonuses:
-            tx.lock_user(user_id)
+        priced = price_order(SETTINGS, prepared, promo_percent, user)
+        if body.pay_bonuses:
+            tx.lock_user(body.user_id)
         created_at = tx.now()
-        tx.insert_order(order_id, user_id, game, pack, qty, fields, nickname, price, cost,
-                        promo, promo_percent, total, pay_bonuses, pay_amount, None,
-                        None, split, sku, created_at)
-        if pay_bonuses:
-            BONUSES.spend(tx, user_id, pay_bonuses, order_id)
+        tx.insert_order(priced.order_id, priced.user_id, priced.game, priced.pack, priced.qty,
+                        priced.fields, priced.nickname, priced.price, priced.cost, priced.promo,
+                        priced.promo_percent, priced.total, priced.pay_bonuses, priced.pay_amount,
+                        None, None, priced.split, priced.sku, created_at, priced.supplier)
+        if body.pay_bonuses:
+            BONUSES.spend(tx, body.user_id, body.pay_bonuses, priced.order_id)
     try:
-        r = httpx.post(VENDOR + "/pay/invoices", json={"order_id": order_id, "amount": money(pay_amount)},
-                       headers={"Idempotency-Key": order_id}, timeout=10)
-        invoice = r.json()
+        invoice = PAYMENT.create_invoice(priced.order_id, money(priced.pay_amount))
         with repository(DB) as tx2:
-            tx2.update_order_invoice(order_id, invoice["id"], invoice["url"])
+            tx2.update_order_invoice(priced.order_id, invoice["id"], invoice["url"])
     except Exception:
         with repository(DB) as tx2:
-            tx2.lock_order(order_id)
-            if pay_bonuses and user_id:
-                BONUSES.restore_order_bonuses(tx2, order_id, user_id, pay_bonuses)
-            if promo:
-                tx2.restore_promo(promo)
-            tx2.delete_order(order_id)
+            tx2.lock_order(priced.order_id)
+            if body.pay_bonuses and body.user_id:
+                BONUSES.restore_order_bonuses(tx2, priced.order_id, body.user_id, body.pay_bonuses)
+            if body.promo:
+                tx2.restore_promo(body.promo)
+            tx2.delete_order(priced.order_id)
         raise ApiError(503, "supplier_unavailable")
-    return order_json(order_id)
+    return order_json(priced.order_id)
 
 
 def build_order(o) -> OrderOut | None:
@@ -314,22 +279,14 @@ def close_order_if_ready(tx, order_id):
     statuses = tx.order_unit_statuses(order_id)
     if not statuses or any(status not in ("completed", "failed") for status in statuses):
         return
-    delivered = sum(1 for status in statuses if status == "completed")
+    new_status, delivered = close_order(statuses)
     now = tx.now()
-    user_id, qty, _, pay_amount, pay_bonuses, promo, payment_id, cl, cb, rf = o
-    if delivered == qty:
-        new_status = "completed"
-    elif delivered > 0:
-        new_status = "partially_completed"
-    else:
-        new_status = "cancelled"
+    user_id, qty, _, pay_amount, pay_bonuses, promo, payment_id, cl, cb, rf, *_ = o
     if delivered > 0 and user_id:
         BONUSES.credit_order_split(tx, o, delivered)
     if delivered < qty:
-        paid = Decimal(str(pay_amount)).quantize(Decimal("0.01"))
-        back = (paid * delivered / qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         if payment_id:
-            tx.queue_refund(order_id, payment_id, paid - back, now)
+            tx.queue_refund(order_id, payment_id, refund_amount(pay_amount, qty, delivered), now)
     if delivered == 0:
         if promo:
             tx.restore_promo(promo)
@@ -338,8 +295,15 @@ def close_order_if_ready(tx, order_id):
     tx.finish_order(order_id, new_status, delivered)
 
 
+def supplier_by_name(name):
+    for supplier in SUPPLIERS:
+        if supplier.name == name:
+            return supplier
+    return SUPPLIERS[0]
+
+
 def submit_unit(unit):
-    unit_id, order_id, unit_index, _, _, _, sku, fields, game, pack = unit
+    unit_id, order_id, unit_index, _, _, _, sku, fields, game, pack, *_ = unit
     if not isinstance(fields, dict):
         fields = json.loads(fields)
     if not sku:
@@ -353,78 +317,46 @@ def submit_unit(unit):
         attempts = tx.mark_unit_submitting(unit_id, WORKER_ID)
     if attempts is None:
         return
+    supplier = supplier_by_name(unit[10] if len(unit) > 10 else None)
     try:
-        r = httpx.post(VENDOR + "/v1/orders",
-                       json={"sku": sku, "fields": fields, "client_ref": order_id},
-                       headers={"X-Api-Key": KEY, "Idempotency-Key": f"{order_id}:{unit_index}"},
-                       timeout=UNIT_HTTP_TIMEOUT)
-    except Exception as exc:
+        purchase = supplier.buy(order_id, unit_index, sku, fields)
+    except SupplierError as exc:
         with repository(DB) as tx:
-            tx.schedule_unit(unit_id, WORKER_ID, "submitting", retry_delay(attempts),
-                             f"{type(exc).__name__}: {exc}"[:500])
+            tx.schedule_unit(unit_id, WORKER_ID, "submitting",
+                             retry_delay(attempts, getattr(exc, "retry_after", 0.0)), str(exc)[:500])
         return
-    if 200 <= r.status_code < 300:
-        try:
-            supplier_order_id = r.json()["id"]
-        except Exception:
-            supplier_order_id = None
-        if not isinstance(supplier_order_id, str) or not supplier_order_id:
-            with repository(DB) as tx:
-                tx.schedule_unit(unit_id, WORKER_ID, "submitting", retry_delay(attempts),
-                                 f"bad supplier response: {r.text[:200]}")
-            return
-        with repository(DB) as tx:
-            o = tx.lock_order(order_id)
-            if not o or o[2] != "processing":
-                return
-            if not tx.record_unit_submitted(unit_id, WORKER_ID, supplier_order_id):
-                return
-            apply_supplier_events(tx, supplier_order_id)
-            close_order_if_ready(tx, order_id)
-        return
-    retry_after = parse_retry_after(r)
-    if is_permanent_submit_failure(r):
-        with repository(DB) as tx:
-            close_failed_unit(tx, unit_id, order_id, f"{r.status_code} {r.text[:200]}")
-        return
-    next_status = "submitting" if r.status_code >= 500 else "new"
     with repository(DB) as tx:
-        tx.schedule_unit(unit_id, WORKER_ID, next_status,
-                         retry_delay(attempts, retry_after), f"{r.status_code} {r.text[:200]}")
+        o = tx.lock_order(order_id)
+        if not o or o[2] != "processing":
+            return
+        if not tx.record_unit_submitted(unit_id, WORKER_ID, purchase.supplier_order_id):
+            return
+        apply_supplier_events(tx, purchase.supplier_order_id)
+        close_order_if_ready(tx, order_id)
 
 
 def poll_unit(unit):
-    unit_id, order_id, _, _, supplier_order_id, attempts, _, _, _, _ = unit
+    unit_id, order_id, _, _, supplier_order_id, attempts, *_, = unit
+    supplier = supplier_by_name(unit[10] if len(unit) > 10 else None)
     try:
-        r = httpx.get(VENDOR + "/v1/orders/" + supplier_order_id,
-                      headers={"X-Api-Key": KEY}, timeout=UNIT_HTTP_TIMEOUT)
-    except Exception as exc:
+        supplier_status = supplier.status(supplier_order_id)
+    except SupplierError as exc:
         with repository(DB) as tx:
             tx.schedule_unit(unit_id, WORKER_ID, "pending", retry_delay(attempts + 1),
-                             f"{type(exc).__name__}: {exc}"[:500], increment_attempts=True)
+                             str(exc)[:500], increment_attempts=True)
         return
-    if 200 <= r.status_code < 300:
-        try:
-            supplier_status = r.json()["status"]
-        except Exception:
-            supplier_status = None
-        mapped = FINAL_SUPPLIER_STATUSES.get(supplier_status)
-        if mapped:
-            with repository(DB) as tx:
-                tx.lock_order(order_id)
-                if tx.finish_unit_with_lease(unit_id, WORKER_ID, mapped):
-                    tx.mark_supplier_order_events_processed(supplier_order_id)
-                    close_order_if_ready(tx, order_id)
-                else:
-                    tx.mark_supplier_order_events_processed(supplier_order_id)
-            return
+    mapped = FINAL_SUPPLIER_STATUSES.get(supplier_status)
+    if mapped:
         with repository(DB) as tx:
-            tx.schedule_unit(unit_id, WORKER_ID, "pending", 0.5, None)
+            tx.lock_order(order_id)
+            if tx.finish_unit_with_lease(unit_id, WORKER_ID, mapped):
+                tx.mark_supplier_order_events_processed(supplier_order_id)
+                close_order_if_ready(tx, order_id)
+            else:
+                tx.mark_supplier_order_events_processed(supplier_order_id)
         return
-    retry_after = parse_retry_after(r)
     with repository(DB) as tx:
-        tx.schedule_unit(unit_id, WORKER_ID, "pending", retry_delay(attempts + 1, retry_after),
-                         f"{r.status_code} {r.text[:200]}", increment_attempts=True)
+        tx.schedule_unit(unit_id, WORKER_ID, "pending", 0.5, None)
 
 
 def process_due_units():
@@ -459,17 +391,15 @@ def process_pending_refunds():
         pending = tx.pending_refunds(50)
     for refund_id, payment_id, amount, key in pending:
         try:
-            r = httpx.post(VENDOR + "/pay/refunds",
-                           json={"payment_id": payment_id, "amount": money(amount)},
-                           headers={"Idempotency-Key": key}, timeout=10)
+            status = PAYMENT.refund(payment_id, money(amount), key)
         except Exception as exc:
             print("возврат не прошёл", payment_id, exc)
             continue
-        if 200 <= r.status_code < 300:
+        if 200 <= status < 300:
             with repository(DB) as tx:
                 tx.mark_refund_done(refund_id)
         else:
-            print("возврат не прошёл", payment_id, r.status_code, r.text)
+            print("возврат не прошёл", payment_id, status)
 
 
 def expire_due_orders():

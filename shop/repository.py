@@ -178,15 +178,16 @@ class Repository:
         self.con.execute("delete from promos where code <> all(%s)", ([promo.code for promo in promos],))
 
     def insert_order(self, order_id, user_id, game, pack, qty, fields, nickname, price, cost, promo,
-                     promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url, split, sku, created_at):
+                     promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url, split, sku, created_at,
+                     supplier=None):
         self.con.execute(
             "insert into orders (id, user_id, game, pack, qty, fields, nickname, status, price, cost, promo, "
             "promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url, split_clan, split_cashback, "
-            "split_referral, split_discount, split_shop, sku, created_at) "
-            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "split_referral, split_discount, split_shop, sku, supplier, created_at) "
+            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (order_id, user_id, game, pack, qty, Jsonb(fields), nickname, "awaiting_payment", price, cost,
              promo, promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url,
-             split.clan, split.cashback, split.referral, split.discount, split.shop, sku, created_at))
+             split.clan, split.cashback, split.referral, split.discount, split.shop, sku, supplier, created_at))
 
     def update_order_invoice(self, order_id, invoice_id, pay_url):
         self.con.execute("update orders set invoice_id = %s, pay_url = %s where id = %s",
@@ -254,15 +255,15 @@ class Repository:
     def lock_order(self, order_id):
         return self.con.execute(
             "select user_id, qty, status, pay_amount, pay_bonuses, promo, payment_id, "
-            "split_clan, split_cashback, split_referral from orders where id = %s for update", (order_id,)
-        ).fetchone()
+            "split_clan, split_cashback, split_referral, supplier from orders where id = %s for update",
+            (order_id,)).fetchone()
 
     def order_unit_statuses(self, order_id):
         return [row[0] for row in self.con.execute(
             "select status from order_units where order_id = %s", (order_id,)).fetchall()]
 
     def claim_due_unit(self, worker_id, lease_seconds):
-        return self.con.execute(
+        row = self.con.execute(
             """with next_unit as (
                 select u.id
                 from order_units u
@@ -281,8 +282,9 @@ class Repository:
             from next_unit n, orders o
             where u.id = n.id and o.id = u.order_id
             returning u.id, u.order_id, u.unit_index, u.status, u.supplier_order_id,
-                      u.attempts, o.sku, o.fields, o.game, o.pack""",
+                      u.attempts, o.sku, o.fields, o.game, o.pack, o.supplier""",
             (worker_id, lease_seconds)).fetchone()
+        return row
 
     def mark_unit_submitting(self, unit_id, worker_id):
         row = self.con.execute(

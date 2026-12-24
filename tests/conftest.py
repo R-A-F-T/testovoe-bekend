@@ -17,7 +17,7 @@ if str(TESTS_DIR) not in sys.path:
 if str(SHOP_DIR) not in sys.path:
     sys.path.insert(0, str(SHOP_DIR))
 
-from support import FakeHttpx, FakeVendor
+from support import FakeVendor, patch_httpx
 
 
 @pytest.fixture(scope="session")
@@ -60,6 +60,6 @@ def api(database_url, main_module, monkeypatch, vendor):
         con.execute("drop table if exists order_bonus_spends, bonus_ledger, bonus_lots, "
                     "order_units, supplier_events, orders, users, promos, clock, "
                     "payments, refunds, schema_migrations cascade")
-    monkeypatch.setattr(main_module, "httpx", FakeHttpx(vendor))
+    patch_httpx(monkeypatch, main_module, vendor)
     with TestClient(main_module.app, raise_server_exceptions=False) as client:
         yield client

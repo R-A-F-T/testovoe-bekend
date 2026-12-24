@@ -9,5 +9,7 @@ def money(x):
 
 def check_sign(raw, sign, secret_name):
     secret = os.getenv(secret_name, "")
+    if not secret or not isinstance(sign, str):
+        return False
     good = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
-    return sign == good
+    return hmac.compare_digest(sign, good)

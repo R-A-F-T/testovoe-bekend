@@ -224,6 +224,11 @@ class Repository:
             "select id from orders where status = 'awaiting_payment' and created_at <= %s "
             "for update skip locked", (cutoff,)).fetchall()
 
+    def processing_order_ids(self, limit):
+        return self.con.execute(
+            "select id from orders where status = 'processing' order by created_at, id limit %s",
+            (limit,)).fetchall()
+
     def pending_refunds(self, limit):
         return self.con.execute(
             "select id, payment_id, amount, idempotency_key from refunds "

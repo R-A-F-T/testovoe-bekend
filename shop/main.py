@@ -276,6 +276,16 @@ def fulfill_order(order_id):
     close_order(order_id, delivered)
 
 
+def process_processing_orders():
+    with repository(DB) as tx:
+        order_ids = tx.processing_order_ids(50)
+    for (order_id,) in order_ids:
+        try:
+            fulfill_order(order_id)
+        except Exception as exc:
+            print("закуп не прошёл", order_id, exc, file=sys.stderr, flush=True)
+
+
 def close_order(order_id, delivered):
     with repository(DB) as tx:
         now = tx.now()
@@ -343,6 +353,7 @@ def _worker_loop():
         try:
             expire_due_orders()
             process_pending_refunds()
+            process_processing_orders()
         except Exception as exc:
             print("фоновая задача:", exc, file=sys.stderr, flush=True)
         _worker_stop.wait(0.25)
@@ -373,8 +384,7 @@ def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
     if not check_sign(raw, request.headers.get("X-Signature"), "PAY_WEBHOOK_SECRET"):
         raise ApiError(401, "bad_signature")
     event = json.loads(raw)
-    if accept_payment(event):
-        fulfill_order(event["order_id"])
+    accept_payment(event)
     return OkOut(ok=True)
 
 

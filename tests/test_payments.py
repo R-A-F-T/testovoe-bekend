@@ -18,6 +18,7 @@ def test_успешная_оплата_закупает_и_начисляет(ap
     o = api.post("/orders", json=order_body(u)).json()
     r = pay_webhook(api, o["id"], o["pay_amount"])
     assert r.status_code == 200, r.text
+    wait_for(lambda: api.get(f"/orders/{o['id']}").json()["status"] == "completed")
     got = api.get(f"/orders/{o['id']}").json()
     assert (got["status"], got["delivered"]) == ("completed", 1)
     assert len(vendor.orders) == 1
@@ -34,6 +35,7 @@ def test_частичная_выдача_возвращает_разницу_и_
     assert o["pay_amount"] == "600.00"
     r = pay_webhook(api, o["id"], o["pay_amount"])
     assert r.status_code == 200, r.text
+    wait_for(lambda: api.get(f"/orders/{o['id']}").json()["status"] == "partially_completed")
     got = api.get(f"/orders/{o['id']}").json()
     assert (got["status"], got["delivered"]) == ("partially_completed", 1)
     wait_for(lambda: len(vendor.refunds) == 1)
@@ -50,6 +52,7 @@ def test_неудача_возвращает_бонусы_промокод_и_д
     assert (o["pay_amount"], api.get(f"/users/{u}/bonuses").json()["available"]) == ("151.00", 0)
     r = pay_webhook(api, o["id"], o["pay_amount"])
     assert r.status_code == 200, r.text
+    wait_for(lambda: api.get(f"/orders/{o['id']}").json()["status"] == "cancelled")
     got = api.get(f"/orders/{o['id']}").json()
     assert (got["status"], got["delivered"]) == ("cancelled", 0)
     wait_for(lambda: len(vendor.refunds) == 1)
@@ -64,6 +67,7 @@ def test_повторный_вебхук_завершённого_заказа_�
     u = create_user(api)
     o = api.post("/orders", json=order_body(u)).json()
     assert pay_webhook(api, o["id"], o["pay_amount"]).status_code == 200
+    wait_for(lambda: api.get(f"/orders/{o['id']}").json()["status"] == "completed")
     assert pay_webhook(api, o["id"], o["pay_amount"]).status_code == 200
     assert len(vendor.orders) == 1
     assert api.get(f"/users/{u}/bonuses").json()["available"] == 1
@@ -80,6 +84,7 @@ def test_неверная_сумма_возвращается_один_раз_и
     assert [(x["payment_id"], x["amount"]) for x in vendor.refunds] == [("bad-1", "100.00")]
     assert vendor.orders == {}
     assert pay_webhook(api, o["id"], o["pay_amount"], payment_id="good-1").status_code == 200
+    wait_for(lambda: api.get(f"/orders/{o['id']}").json()["status"] == "completed")
     assert api.get(f"/orders/{o['id']}").json()["status"] == "completed"
     assert len(vendor.orders) == 1
     assert len(vendor.refunds) == 1
@@ -90,6 +95,7 @@ def test_второй_платёж_по_закрытому_заказу_возв
     u = create_user(api)
     o = api.post("/orders", json=order_body(u)).json()
     assert pay_webhook(api, o["id"], o["pay_amount"], payment_id="first").status_code == 200
+    wait_for(lambda: api.get(f"/orders/{o['id']}").json()["status"] == "completed")
     assert api.get(f"/orders/{o['id']}").json()["status"] == "completed"
     assert pay_webhook(api, o["id"], o["pay_amount"], payment_id="second").status_code == 200
     wait_for(lambda: len(vendor.refunds) == 1)
@@ -103,6 +109,7 @@ def test_возврат_повторяется_после_ошибок_касс�
     vendor.refund_failures = 2
     o = api.post("/orders", json=order_body(create_user(api))).json()
     assert pay_webhook(api, o["id"], o["pay_amount"]).status_code == 200
+    wait_for(lambda: api.get(f"/orders/{o['id']}").json()["status"] == "cancelled")
     assert api.get(f"/orders/{o['id']}").json()["status"] == "cancelled"
     wait_for(lambda: len(vendor.refunds) == 1)
     time.sleep(0.6)
@@ -135,6 +142,7 @@ def test_необработанный_возврат_подхватываетс�
     vendor.finals = ["FAILED"]
     o = api.post("/orders", json=order_body(create_user(api))).json()
     assert pay_webhook(api, o["id"], o["pay_amount"]).status_code == 200
+    main_module.fulfill_order(o["id"])
     assert api.get(f"/orders/{o['id']}").json()["status"] == "cancelled"
     assert vendor.refunds == []
     main_module.startup()

@@ -208,6 +208,14 @@ def create_order(body: OrderIn):
         if not available or cost >= price:
             raise ApiError(409, "cannot_sell")
 
+        if promo:
+            cur.execute("update promos set used = used + 1 where code = %s and used < max_uses returning percent",
+                        (promo,))
+            claimed = cur.fetchone()
+            if not claimed:
+                raise ApiError(409, "promo_used")
+            promo_percent = claimed[0]
+
         split = split_for_order(game, pack, price, cost, qty, promo_percent, user)
         total = price * qty - split.discount
         pay_amount = total - pay_bonuses
@@ -226,8 +234,6 @@ def create_order(body: OrderIn):
             (order_id, user_id, game, pack, qty, json.dumps(fields), nickname, "awaiting_payment", price, cost,
              promo, promo_percent, total, pay_bonuses, pay_amount, invoice["id"], invoice["url"],
              split.clan, split.cashback, split.referral, split.discount, split.shop))
-        if promo:
-            cur.execute("update promos set used = used + 1 where code = %s", (promo,))
         if pay_bonuses:
             cur.execute("update users set balance = balance - %s where id = %s", (pay_bonuses, user_id))
     return order_json(order_id)

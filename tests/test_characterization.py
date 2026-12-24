@@ -113,6 +113,14 @@ def test_промокод_не_найден_и_закончился(api):
     assert (r.status_code, r.json()) == (409, {"code": "promo_used"})
 
 
+def test_отказ_после_захвата_промокода_возвращает_применение(api):
+    u = create_user(api, bonuses=300)
+    r = api.post("/orders", json=order_body(u, promo="LAST", pay_bonuses=300))
+    assert (r.status_code, r.json()) == (422, {"code": "too_many_bonuses"})
+    r = api.post("/orders", json=order_body(u, promo="LAST"))
+    assert r.status_code == 201, r.text
+
+
 def test_бонусы_отказы(api):
     u = create_user(api, bonuses=300)
     r = api.post("/orders", json=order_body(u, pay_bonuses=301))

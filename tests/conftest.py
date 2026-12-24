@@ -57,7 +57,7 @@ def vendor():
 @pytest.fixture()
 def api(database_url, main_module, monkeypatch, vendor):
     with psycopg.connect(database_url, autocommit=True) as con:
-        con.execute("drop table if exists orders, users, promos, clock cascade")
+        con.execute("drop table if exists orders, users, promos, clock, payments, refunds cascade")
     monkeypatch.setattr(main_module, "httpx", FakeHttpx(vendor))
     with TestClient(main_module.app, raise_server_exceptions=False) as client:
         yield client

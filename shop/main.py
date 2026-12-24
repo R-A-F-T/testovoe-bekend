@@ -2,10 +2,11 @@
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 from datetime import timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 import httpx
 import psycopg
@@ -101,9 +102,29 @@ def startup():
             "on conflict (code) do update set percent = excluded.percent, max_uses = excluded.max_uses",
             (promo.code, promo.percent, promo.max_uses))
     cur.execute("delete from promos where code <> all(%s)", ([promo.code for promo in SETTINGS.promos],))
+    cur.execute("""create table if not exists payments (
+        payment_id text primary key,
+        order_id text not null,
+        amount numeric(14,2) not null,
+        status text not null,
+        created_at timestamptz not null)""")
+    cur.execute("""create table if not exists refunds (
+        id bigserial primary key,
+        order_id text,
+        payment_id text not null unique,
+        amount numeric(14,2) not null,
+        idempotency_key text not null unique,
+        status text not null,
+        created_at timestamptz not null)""")
     clock.init(cur)
     con.commit()
     con.close()
+    start_workers()
+
+
+@app.on_event("shutdown")
+def shutdown():
+    stop_workers()
 
 
 @app.get("/games", response_model=list[GameOut], response_model_exclude_none=True)
@@ -318,39 +339,85 @@ def sales_report(date_from: str = Query(alias="from"), date_to: str = Query(alia
     return out
 
 
-@app.post("/webhooks/pay", response_model=OkOut)
-def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
-    if not check_sign(raw, request.headers.get("X-Signature"), "PAY_WEBHOOK_SECRET"):
-        raise ApiError(401, "bad_signature")
-    event = json.loads(raw)
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select id, user_id, game, pack, qty, fields, status, price, cost, promo, promo_percent, "
-                "pay_bonuses, pay_amount, split_clan, split_cashback, split_referral, sku "
-                "from orders where id = %s", (event["order_id"],))
+def queue_refund(cur, order_id, payment_id, amount, now):
+    if amount <= 0:
+        return
+    cur.execute(
+        "insert into refunds (order_id, payment_id, amount, idempotency_key, status, created_at) "
+        "values (%s, %s, %s, %s, 'pending', %s) on conflict (payment_id) do nothing",
+        (order_id, payment_id, amount, f"refund:{payment_id}", now))
+
+
+def restore_order_resources(cur, user_id, promo, pay_bonuses):
+    if pay_bonuses and user_id:
+        cur.execute("update users set balance = balance + %s where id = %s", (pay_bonuses, user_id))
+    if promo:
+        cur.execute("update promos set used = used - 1 where code = %s and used > 0", (promo,))
+
+
+def expire_locked_order(cur, order_id):
+    cur.execute("select status, user_id, promo, pay_bonuses from orders where id = %s", (order_id,))
     o = cur.fetchone()
-    if not o:
-        con.close()
-        raise ApiError(404, "not_found")
-    if o[6] != "awaiting_payment":
-        con.close()
-        return OkOut(ok=True)
-    order_id = o[0]
-    qty = o[4]
-    sku = o[16]
+    if not o or o[0] != "awaiting_payment":
+        return False
+    cur.execute("update orders set status = 'expired' where id = %s and status = 'awaiting_payment'", (order_id,))
+    restore_order_resources(cur, o[1], o[2], o[3])
+    return True
+
+
+def accept_payment(event):
+    order_id = event["order_id"]
+    payment_id = event["payment_id"]
+    amount = Decimal(str(event["amount"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    with connect() as con:
+        cur = con.cursor()
+        now = clock.now(cur)
+        cur.execute(
+            "insert into payments (payment_id, order_id, amount, status, created_at) "
+            "values (%s, %s, %s, 'received', %s) on conflict (payment_id) do nothing returning payment_id",
+            (payment_id, order_id, amount, now))
+        if not cur.fetchone():
+            return False
+        cur.execute("select status, pay_amount, created_at from orders where id = %s for update", (order_id,))
+        o = cur.fetchone()
+        if not o:
+            raise ApiError(404, "not_found")
+        status, pay_amount, created_at = o
+        accepted = False
+        if status == "awaiting_payment" and now >= created_at + timedelta(minutes=60):
+            expire_locked_order(cur, order_id)
+            queue_refund(cur, order_id, payment_id, amount, now)
+            payment_status = "refunded"
+        elif status == "awaiting_payment" and amount == Decimal(str(pay_amount)).quantize(Decimal("0.01")):
+            cur.execute("update orders set status = 'processing', payment_id = %s where id = %s",
+                        (payment_id, order_id))
+            payment_status = "accepted"
+            accepted = True
+        else:
+            queue_refund(cur, order_id, payment_id, amount, now)
+            payment_status = "refunded"
+        cur.execute("update payments set status = %s where payment_id = %s", (payment_status, payment_id))
+        return accepted
+
+
+def fulfill_order(order_id):
+    with connect() as con:
+        cur = con.cursor()
+        cur.execute("select game, pack, qty, fields, status, sku from orders where id = %s", (order_id,))
+        o = cur.fetchone()
+    if not o or o[4] != "processing":
+        return
+    game, pack, qty, fields, _, sku = o
     if not sku:
-        pack_def = SETTINGS.find_pack(o[2], o[3])
+        pack_def = SETTINGS.find_pack(game, pack)
         if pack_def is None:
-            con.close()
             raise ApiError(409, "cannot_sell")
         sku = pack_def.sku
-
-    # закупаем у поставщика
     delivered = 0
     for i in range(qty):
         r = httpx.post(VENDOR + "/v1/orders",
-                       json={"sku": sku, "fields": json.loads(o[5]), "client_ref": order_id},
-                       headers={"X-Api-Key": KEY, "Idempotency-Key": str(uuid.uuid4())}, timeout=10)
+                       json={"sku": sku, "fields": json.loads(fields), "client_ref": order_id},
+                       headers={"X-Api-Key": KEY, "Idempotency-Key": f"{order_id}:{i}"}, timeout=10)
         if r.status_code != 201:
             print("поставщик не принял заказ", order_id, r.status_code, r.text)
             continue
@@ -363,45 +430,124 @@ def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
             time.sleep(0.3)
         if status == "COMPLETED":
             delivered = delivered + 1
+    close_order(order_id, delivered)
 
-    if delivered == qty:
-        new_status = "completed"
-    elif delivered > 0:
-        new_status = "partially_completed"
-    else:
-        new_status = "cancelled"
 
-    if delivered > 0 and o[1]:
-        cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (o[1],))
-        user = cur.fetchone()
-        cl, cb, rf = o[13], o[14], o[15]
-        if user[2] and cl:
-            cur.execute("update users set balance = balance + %s where id = %s", (cl * delivered // qty, user[2]))
-        if cb:
-            cur.execute("update users set balance = balance + %s where id = %s", (cb * delivered // qty, user[0]))
-        if user[1] and rf:
-            cur.execute("update users set balance = balance + %s where id = %s", (rf * delivered // qty, user[1]))
+def close_order(order_id, delivered):
+    with connect() as con:
+        cur = con.cursor()
+        now = clock.now(cur)
+        cur.execute("select user_id, qty, status, pay_amount, pay_bonuses, promo, payment_id, "
+                    "split_clan, split_cashback, split_referral from orders where id = %s for update",
+                    (order_id,))
+        o = cur.fetchone()
+        if not o or o[2] != "processing":
+            return
+        user_id, qty, _, pay_amount, pay_bonuses, promo, payment_id, cl, cb, rf = o
+        if delivered == qty:
+            new_status = "completed"
+        elif delivered > 0:
+            new_status = "partially_completed"
+        else:
+            new_status = "cancelled"
+        if delivered > 0 and user_id:
+            cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (user_id,))
+            user = cur.fetchone()
+            if user:
+                if user[2] and cl:
+                    cur.execute("update users set balance = balance + %s where id = %s",
+                                (cl * delivered // qty, user[2]))
+                if cb:
+                    cur.execute("update users set balance = balance + %s where id = %s",
+                                (cb * delivered // qty, user[0]))
+                if user[1] and rf:
+                    cur.execute("update users set balance = balance + %s where id = %s",
+                                (rf * delivered // qty, user[1]))
+        if delivered < qty:
+            paid = Decimal(str(pay_amount)).quantize(Decimal("0.01"))
+            back = (paid * delivered / qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if payment_id:
+                queue_refund(cur, order_id, payment_id, paid - back, now)
+        if delivered == 0:
+            restore_order_resources(cur, user_id, promo, pay_bonuses)
+        cur.execute("update orders set status = %s, delivered = %s where id = %s",
+                    (new_status, delivered, order_id))
 
-    # возврат
-    if delivered < qty:
-        refund = o[12] - round(o[12] * delivered / qty, 2)
+
+def process_pending_refunds():
+    with connect() as con:
+        cur = con.cursor()
+        cur.execute("select id, payment_id, amount, idempotency_key from refunds "
+                    "where status = 'pending' order by id limit 50")
+        pending = cur.fetchall()
+    for refund_id, payment_id, amount, key in pending:
         try:
-            r = httpx.post(VENDOR + "/pay/refunds", json={"payment_id": event["payment_id"], "amount": money(refund)},
-                           headers={"Idempotency-Key": str(uuid.uuid4())}, timeout=10)
-            if r.status_code != 201:
-                print("возврат не прошёл", order_id, r.text)
-        except Exception as e:
-            print("возврат не прошёл", order_id, e)
-    if delivered == 0:
-        if o[11] and o[1]:
-            cur.execute("update users set balance = balance + %s where id = %s", (o[11], o[1]))
-        if o[9]:
-            cur.execute("update promos set used = used - 1 where code = %s", (o[9],))
+            r = httpx.post(VENDOR + "/pay/refunds",
+                           json={"payment_id": payment_id, "amount": money(amount)},
+                           headers={"Idempotency-Key": key}, timeout=10)
+        except Exception as exc:
+            print("возврат не прошёл", payment_id, exc)
+            continue
+        if 200 <= r.status_code < 300:
+            with connect() as con:
+                con.cursor().execute("update refunds set status = 'done' where id = %s and status = 'pending'",
+                                     (refund_id,))
+        else:
+            print("возврат не прошёл", payment_id, r.status_code, r.text)
 
-    cur.execute("update orders set status = %s, delivered = %s, payment_id = %s where id = %s",
-                (new_status, delivered, event["payment_id"], order_id))
-    con.commit()
-    con.close()
+
+def expire_due_orders():
+    with connect() as con:
+        cur = con.cursor()
+        now = clock.now(cur)
+        cur.execute("select id from orders where status = 'awaiting_payment' "
+                    "and created_at + interval '60 minutes' <= %s for update skip locked", (now,))
+        for (order_id,) in cur.fetchall():
+            expire_locked_order(cur, order_id)
+
+
+_worker_stop = threading.Event()
+_worker_thread = None
+_worker_lock = threading.Lock()
+
+
+def _worker_loop():
+    while not _worker_stop.is_set():
+        try:
+            expire_due_orders()
+            process_pending_refunds()
+        except Exception as exc:
+            print("фоновая задача:", exc, file=sys.stderr, flush=True)
+        _worker_stop.wait(0.25)
+
+
+def start_workers():
+    global _worker_thread
+    with _worker_lock:
+        if _worker_thread is not None and _worker_thread.is_alive():
+            return
+        _worker_stop.clear()
+        _worker_thread = threading.Thread(target=_worker_loop, name="shop-worker", daemon=True)
+        _worker_thread.start()
+
+
+def stop_workers():
+    global _worker_thread
+    with _worker_lock:
+        thread = _worker_thread
+        _worker_thread = None
+        _worker_stop.set()
+    if thread is not None:
+        thread.join(timeout=5)
+
+
+@app.post("/webhooks/pay", response_model=OkOut)
+def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
+    if not check_sign(raw, request.headers.get("X-Signature"), "PAY_WEBHOOK_SECRET"):
+        raise ApiError(401, "bad_signature")
+    event = json.loads(raw)
+    if accept_payment(event):
+        fulfill_order(event["order_id"])
     return OkOut(ok=True)
 
 

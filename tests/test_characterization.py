@@ -57,6 +57,17 @@ def test_история_заказов_покупателя(api):
     assert [i["id"] for i in page["items"]] == [second["id"], first["id"]]
 
 
+def test_поиск_заказов_по_игроку(api):
+    u = create_user(api)
+    a = api.post("/orders", json=order_body(u, fields={"player_id": "71234567"})).json()
+    api.post("/orders", json=order_body(u, fields={"player_id": "76543210"}))
+    r = api.get("/orders", params={"player_id": "71234567"})
+    assert r.status_code == 200, r.text
+    assert [o["id"] for o in r.json()] == [a["id"]]
+    r = api.get("/orders")
+    assert (r.status_code, r.json()) == (422, {"code": "bad_request"})
+
+
 def test_неизвестный_товар(api):
     r = api.post("/orders", json=order_body(create_user(api), pack="sa-999"))
     assert (r.status_code, r.json()) == (422, {"code": "unknown_pack"})

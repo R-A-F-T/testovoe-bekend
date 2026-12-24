@@ -31,7 +31,10 @@ KEY = os.getenv("SUPPLIER_KEY", "test-key")
 WORKER_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
 UNIT_LEASE_SECONDS = 8
 UNIT_HTTP_TIMEOUT = 5
-FINAL_SUPPLIER_STATUSES = {"COMPLETED": "completed", "FAILED": "failed", "CANCELED": "failed"}
+FINAL_SUPPLIER_STATUSES = {
+    "COMPLETED": "completed", "FAILED": "failed", "CANCELED": "failed",
+    "done": "completed", "rejected": "failed",
+}
 
 try:
     SETTINGS = load_config(os.getenv("SHOP_FILE", str(DEFAULT_SHOP_FILE)))

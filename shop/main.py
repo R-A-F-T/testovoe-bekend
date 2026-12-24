@@ -270,14 +270,18 @@ def user_orders(user_id: str, page: int = 1, per_page: int = 20):
 
 
 @app.get("/orders", response_model=list[OrderOut])
-def find_orders(player_id: str):
-    # для поддержки: заказы по ID игрока
+def find_orders(request: Request):
+    values = list(request.query_params.values())
+    if not values:
+        raise ApiError(422, "bad_request")
+    wanted = values[0]
     con = connect()
     cur = con.cursor()
     cur.execute("select id, fields, created_at from orders")
     found = []
     for r in cur.fetchall():
-        if json.loads(r[1]).get("player_id") == player_id:
+        fields = json.loads(r[1])
+        if any(isinstance(value, str) and value == wanted for value in fields.values()):
             found.append(r)
     con.close()
     found.sort(key=lambda r: (r[2], r[0]), reverse=True)

@@ -55,14 +55,6 @@ GAMES = [
         ],
     },
 ]
-
-# товар -> [игра, sku поставщика, цена]
-PACKS = {
-    "sa-100": ["star-arena", "SA100", 300.0],
-    "sa-500": ["star-arena", "SA500", 704.0],
-    "nl-60": ["nova-legends", "NL60", 195.0],
-    "nl-10": ["nova-legends", "NL10", 40.5],
-}
 GAME_BY_SLUG = {game["slug"]: game for game in GAMES}
 
 
@@ -103,13 +95,19 @@ def startup():
         total double precision, pay_bonuses int, pay_amount double precision,
         delivered int not null default 0, invoice_id text, pay_url text, payment_id text,
         created_at timestamptz default now(), split_clan int, split_cashback int, split_referral int,
-        split_discount numeric(14,2), split_shop numeric(14,2))""")
+        split_discount numeric(14,2), split_shop numeric(14,2), sku text)""")
     cur.execute("""alter table orders
         add column if not exists split_clan int,
         add column if not exists split_cashback int,
         add column if not exists split_referral int,
         add column if not exists split_discount numeric(14,2),
-        add column if not exists split_shop numeric(14,2)""")
+        add column if not exists split_shop numeric(14,2),
+        add column if not exists sku text""")
+    cur.execute("select id, game, pack from orders where sku is null")
+    for order_id, game, pack in cur.fetchall():
+        pack_def = SETTINGS.find_pack(game, pack)
+        if pack_def is not None:
+            cur.execute("update orders set sku = %s where id = %s", (pack_def.sku, order_id))
     cur.execute("select id, user_id, game, pack, qty, price, cost, promo_percent from orders where split_clan is null")
     for o in cur.fetchall():
         user = None
@@ -167,10 +165,11 @@ def create_order(body: OrderIn):
     promo = body.promo
     pay_bonuses = body.pay_bonuses
 
-    if pack not in PACKS or PACKS[pack][0] != game:
+    pack_def = SETTINGS.find_pack(game, pack)
+    if pack_def is None:
         raise ApiError(422, "unknown_pack")
-    sku = PACKS[pack][1]
-    price = Decimal(str(PACKS[pack][2]))
+    sku = pack_def.sku
+    price = pack_def.price
     validate_game_fields(fields, GAME_BY_SLUG[game])
 
     with connect() as con:
@@ -237,11 +236,11 @@ def create_order(body: OrderIn):
         cur.execute(
             "insert into orders (id, user_id, game, pack, qty, fields, nickname, status, price, cost, promo, "
             "promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url, split_clan, split_cashback, "
-            "split_referral, split_discount, split_shop) "
-            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "split_referral, split_discount, split_shop, sku) "
+            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (order_id, user_id, game, pack, qty, json.dumps(fields), nickname, "awaiting_payment", price, cost,
              promo, promo_percent, total, pay_bonuses, pay_amount, invoice["id"], invoice["url"],
-             split.clan, split.cashback, split.referral, split.discount, split.shop))
+             split.clan, split.cashback, split.referral, split.discount, split.shop, sku))
         if pay_bonuses:
             cur.execute("update users set balance = balance - %s where id = %s", (pay_bonuses, user_id))
     return order_json(order_id)
@@ -341,7 +340,7 @@ def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
     con = connect()
     cur = con.cursor()
     cur.execute("select id, user_id, game, pack, qty, fields, status, price, cost, promo, promo_percent, "
-                "pay_bonuses, pay_amount, split_clan, split_cashback, split_referral "
+                "pay_bonuses, pay_amount, split_clan, split_cashback, split_referral, sku "
                 "from orders where id = %s", (event["order_id"],))
     o = cur.fetchone()
     if not o:
@@ -352,7 +351,13 @@ def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
         return OkOut(ok=True)
     order_id = o[0]
     qty = o[4]
-    sku = PACKS[o[3]][1]
+    sku = o[16]
+    if not sku:
+        pack_def = SETTINGS.find_pack(o[2], o[3])
+        if pack_def is None:
+            con.close()
+            raise ApiError(409, "cannot_sell")
+        sku = pack_def.sku
 
     # закупаем у поставщика
     delivered = 0

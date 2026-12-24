@@ -202,6 +202,9 @@ def test_старые_заказы_без_разбивки_заполняютс�
     o = api.post("/orders", json=order_body(u, promo="HALF")).json()
     with psycopg.connect(database_url, autocommit=True) as con:
         con.execute("update orders set split_clan = null, split_cashback = null, split_referral = null, "
-                    "split_discount = null, split_shop = null where id = %s", (o["id"],))
+                    "split_discount = null, split_shop = null, sku = null where id = %s", (o["id"],))
     main_module.startup()
+    with psycopg.connect(database_url) as con:
+        row = con.execute("select sku from orders where id = %s", (o["id"],)).fetchone()
+    assert row == ("SA100",)
     assert api.get(f"/orders/{o['id']}").json()["split"] == o["split"]

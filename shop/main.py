@@ -11,6 +11,7 @@ import httpx
 import psycopg
 from fastapi import Depends, FastAPI, Query, Request
 
+import clock
 from config import ConfigError, DEFAULT_SHOP_FILE, load_config
 from errors import ApiError, register_error_handlers
 from helpers import check_sign, money
@@ -100,6 +101,7 @@ def startup():
             "on conflict (code) do update set percent = excluded.percent, max_uses = excluded.max_uses",
             (promo.code, promo.percent, promo.max_uses))
     cur.execute("delete from promos where code <> all(%s)", ([promo.code for promo in SETTINGS.promos],))
+    clock.init(cur)
     con.commit()
     con.close()
 
@@ -212,14 +214,15 @@ def create_order(body: OrderIn):
         r = httpx.post(VENDOR + "/pay/invoices", json={"order_id": order_id, "amount": money(pay_amount)},
                        headers={"Idempotency-Key": order_id}, timeout=10)
         invoice = r.json()
+        created_at = clock.now(cur)
         cur.execute(
             "insert into orders (id, user_id, game, pack, qty, fields, nickname, status, price, cost, promo, "
             "promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url, split_clan, split_cashback, "
-            "split_referral, split_discount, split_shop, sku) "
-            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "split_referral, split_discount, split_shop, sku, created_at) "
+            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (order_id, user_id, game, pack, qty, json.dumps(fields), nickname, "awaiting_payment", price, cost,
              promo, promo_percent, total, pay_bonuses, pay_amount, invoice["id"], invoice["url"],
-             split.clan, split.cashback, split.referral, split.discount, split.shop, sku))
+             split.clan, split.cashback, split.referral, split.discount, split.shop, sku, created_at))
         if pay_bonuses:
             cur.execute("update users set balance = balance - %s where id = %s", (pay_bonuses, user_id))
     return order_json(order_id)
@@ -418,4 +421,13 @@ if os.getenv("TEST_MODE") == "1":
         cur.execute("update users set balance = balance + %s where id = %s", (body["amount"], body["user_id"]))
         con.commit()
         con.close()
+        return OkOut(ok=True)
+
+    @app.post("/test/advance", response_model=OkOut)
+    def test_advance(body: dict):
+        seconds = body.get("seconds")
+        if isinstance(seconds, bool) or not isinstance(seconds, int):
+            raise ApiError(422, "bad_request")
+        with connect() as con:
+            clock.advance(con.cursor(), seconds)
         return OkOut(ok=True)

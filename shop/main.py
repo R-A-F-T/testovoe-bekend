@@ -13,7 +13,7 @@ from fastapi import Depends, FastAPI, Query, Request
 
 from config import ConfigError, DEFAULT_SHOP_FILE, load_config
 from errors import ApiError, register_error_handlers
-from helpers import check_sign, get_cashback, get_clan, get_referral, money
+from helpers import check_sign, money
 from pricing import calculate_split
 from schemas import (BonusesOut, GameOut, OkOut, OrderIn, OrderOut, OrdersPageOut, SalesRowOut,
                      SplitOut, UserIn, UserOut)
@@ -41,13 +41,14 @@ async def raw_body(request: Request):
 
 
 def split_for_order(game, pack, price, cost, qty, promo_percent, user):
+    clan_percent, cashback_percent, referral_percent = SETTINGS.bonus_for(game, pack)
     return calculate_split(
         price=Decimal(str(price)),
         cost=Decimal(str(cost)),
         qty=qty,
-        clan_percent=Decimal(str(get_clan(game, pack))),
-        cashback_percent=Decimal(str(get_cashback(game, pack))),
-        referral_percent=Decimal(str(get_referral(game, pack))),
+        clan_percent=clan_percent,
+        cashback_percent=cashback_percent,
+        referral_percent=referral_percent,
         promo_percent=Decimal(str(promo_percent or 0)),
         has_user=user is not None,
         has_clan_inviter=bool(user and user[2]),

@@ -1,0 +1,1 @@
+from domain.validation import validate_game_fields

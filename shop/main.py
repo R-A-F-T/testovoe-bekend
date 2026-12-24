@@ -1,63 +1,53 @@
 """Магазин игровой валюты."""
 import json
 import os
-import re
-import time
+import sys
+import threading
 import uuid
-from datetime import timedelta, timezone
+from datetime import timedelta
+from decimal import Decimal, ROUND_HALF_UP
 
 import httpx
-import psycopg
 from fastapi import Depends, FastAPI, Query, Request
-from fastapi.responses import JSONResponse
 
-from helpers import check_sign, get_cashback, get_clan, get_referral, money
+from bonuses import BonusService
+from config import ConfigError, DEFAULT_SHOP_FILE, load_config
+from db import Database
+from domain.errors import ApiError
+from domain.orders import OrderRequest, close_order, prepare_order, price_order, refund_amount
+from domain.suppliers import SupplierError
+from errors import register_error_handlers
+from helpers import check_sign, money
+from migrations import apply_migrations
+from repository import repository
+from schemas import (BonusesOut, GameOut, OkOut, OrderIn, OrderOut, OrdersPageOut, SalesRowOut,
+                     SplitOut, UserIn, UserOut)
+from suppliers import build_payment_client, build_suppliers
+from validation import validate_game_fields
 
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/shop")
 VENDOR = os.getenv("VENDOR_URL", "http://127.0.0.1:9000")
 KEY = os.getenv("SUPPLIER_KEY", "test-key")
-
-app = FastAPI()
-
-GAMES = [
-    {
-        "slug": "star-arena",
-        "title": "Star Arena",
-        "fields": [{"name": "player_id", "label": "ID игрока", "pattern": "[0-9]{6,12}"}],
-        "packs": [
-            {"id": "sa-100", "title": "100 звёзд", "price": "300.00"},
-            {"id": "sa-500", "title": "500 звёзд", "price": "704.00"},
-        ],
-    },
-    {
-        "slug": "nova-legends",
-        "title": "Nova Legends",
-        "fields": [
-            {"name": "player_id", "label": "ID игрока", "pattern": "[0-9]{6,12}"},
-            {"name": "server", "label": "Сервер", "options": ["eu", "asia"]},
-        ],
-        "packs": [
-            {"id": "nl-60", "title": "60 кристаллов", "price": "195.00"},
-            {"id": "nl-10", "title": "10 кристаллов", "price": "40.50"},
-        ],
-    },
-]
-
-# товар -> [игра, sku поставщика, цена]
-PACKS = {
-    "sa-100": ["star-arena", "SA100", 300.0],
-    "sa-500": ["star-arena", "SA500", 704.0],
-    "nl-60": ["nova-legends", "NL60", 195.0],
-    "nl-10": ["nova-legends", "NL10", 40.5],
+WORKER_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+UNIT_LEASE_SECONDS = 8
+UNIT_HTTP_TIMEOUT = 5
+FINAL_SUPPLIER_STATUSES = {
+    "COMPLETED": "completed", "FAILED": "failed", "CANCELED": "failed",
+    "done": "completed", "rejected": "failed",
 }
 
+try:
+    SETTINGS = load_config(os.getenv("SHOP_FILE", str(DEFAULT_SHOP_FILE)))
+except ConfigError as exc:
+    print(f"Ошибка в файле настроек: {exc}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
 
-def connect():
-    return psycopg.connect(DB_URL)
-
-
-def err(text, status=400):
-    return JSONResponse({"error": text}, status)
+app = FastAPI()
+register_error_handlers(app)
+DB = Database(DB_URL)
+BONUSES = BonusService(DB)
+SUPPLIERS = build_suppliers()
+PAYMENT = build_payment_client()
 
 
 async def raw_body(request: Request):
@@ -66,380 +56,455 @@ async def raw_body(request: Request):
 
 @app.on_event("startup")
 def startup():
-    con = connect()
-    cur = con.cursor()
-    cur.execute("""create table if not exists users (
-        id text primary key, referrer_id text, clan_inviter_id text, balance int not null default 0)""")
-    cur.execute("""create table if not exists promos (
-        code text primary key, percent int, max_uses int, used int not null default 0)""")
-    cur.execute("""create table if not exists orders (
-        id text primary key, user_id text, game text, pack text, qty int, fields text, nickname text,
-        status text, price double precision, cost double precision, promo text, promo_percent int,
-        total double precision, pay_bonuses int, pay_amount double precision,
-        delivered int not null default 0, invoice_id text, pay_url text, payment_id text,
-        created_at timestamptz default now())""")
-    for p in [("HALF", 50, 1000), ("THIRD", 33, 1000), ("LAST", 50, 1)]:
-        cur.execute("insert into promos (code, percent, max_uses) values (%s, %s, %s) on conflict do nothing", p)
-    con.commit()
-    con.close()
+    apply_migrations(DB, {"settings": SETTINGS})
+    with repository(DB) as tx:
+        tx.backfill_order_snapshots(SETTINGS)
+        tx.sync_promos(SETTINGS.promos)
+    start_workers()
 
 
-@app.get("/games")
+@app.on_event("shutdown")
+def shutdown():
+    stop_workers()
+
+
+@app.get("/games", response_model=list[GameOut], response_model_exclude_none=True)
 def games():
-    return GAMES
+    return SETTINGS.public_games()
 
 
-@app.put("/users/{user_id}")
-def put_user(user_id: str, body: dict):
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select id from users where id = %s", (user_id,))
-    if cur.fetchone():
-        cur.execute("update users set referrer_id = %s, clan_inviter_id = %s where id = %s",
-                    (body.get("referrer_id"), body.get("clan_inviter_id"), user_id))
-    else:
-        cur.execute("insert into users (id, referrer_id, clan_inviter_id) values (%s, %s, %s)",
-                    (user_id, body.get("referrer_id"), body.get("clan_inviter_id")))
-    con.commit()
-    con.close()
-    return {"id": user_id}
+@app.put("/users/{user_id}", response_model=UserOut)
+def put_user(user_id: str, body: UserIn):
+    with repository(DB) as tx:
+        tx.put_user(user_id, body.referrer_id, body.clan_inviter_id)
+    return UserOut(id=user_id)
 
 
-@app.get("/users/{user_id}/bonuses")
+@app.get("/users/{user_id}/bonuses", response_model=BonusesOut)
 def get_bonuses(user_id: str):
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select balance from users where id = %s", (user_id,))
-    row = cur.fetchone()
-    con.close()
-    if not row:
-        return err("покупатель не найден", 404)
-    return {"available": row[0]}
+    available, pending, burning = BONUSES.summary(user_id)
+    return BonusesOut(available=available, pending=pending, burning=burning)
 
 
-@app.post("/orders")
-def create_order(body: dict):
-    user_id = body.get("user_id")
-    game = body["game"]
-    pack = body["pack"]
-    qty = body["qty"]
-    fields = body["fields"]
-    promo = body.get("promo")
-    pay_bonuses = body.get("pay_bonuses") or 0
-
-    if pack not in PACKS or PACKS[pack][0] != game:
-        return err("товар не найден", 404)
-    if qty < 1 or qty > 10:
-        return err("неверное количество")
-    sku = PACKS[pack][1]
-    price = PACKS[pack][2]
-
-    # проверяем поля
-    if game == "star-arena":
-        if not re.match("[0-9]{6,12}", str(fields.get("player_id"))):
-            return err("неверный ID игрока")
-    elif game == "nova-legends":
-        if not re.match("[0-9]{6,12}", str(fields.get("player_id"))):
-            return err("неверный ID игрока")
-        if fields.get("server") not in ["eu", "asia"]:
-            return err("неверный сервер")
-
-    con = connect()
-    cur = con.cursor()
-    user = None
-    if user_id:
-        cur.execute("select id, referrer_id, clan_inviter_id, balance from users where id = %s", (user_id,))
-        user = cur.fetchone()
-        if not user:
-            con.close()
-            return err("покупатель не найден")
-    if pay_bonuses:
-        if not user or user[3] < pay_bonuses:
-            con.close()
-            return err("не хватает бонусов")
-
-    promo_percent = 0
-    if promo:
-        cur.execute("select percent, max_uses, used from promos where code = %s", (promo,))
-        p = cur.fetchone()
-        if not p:
-            con.close()
-            return err("промокод не найден")
-        if p[2] >= p[1]:
-            con.close()
-            return err("промокод уже использован")
-        promo_percent = p[0]
-
-    # спрашиваем поставщика
-    try:
-        r = httpx.get(VENDOR + "/v1/packs", headers={"X-Api-Key": KEY}, timeout=10)
-        cost = None
-        available = False
-        for p in r.json():
-            if p["sku"] == sku:
-                cost = float(p["cost"])
-                available = p["available"]
-        r = httpx.post(VENDOR + "/v1/players/check", json={"sku": sku, "fields": fields},
-                       headers={"X-Api-Key": KEY}, timeout=10)
-    except Exception:
-        con.close()
-        return err("поставщик недоступен")
-    if r.status_code == 404:
-        con.close()
-        return err("игрок не найден")
-    if r.status_code != 200:
-        con.close()
-        return err("поставщик недоступен")
-    nickname = r.json()["nickname"]
-    if not available or cost >= price:
-        con.close()
-        return err("товар сейчас нельзя купить")
-
-    # считаем скидку
-    markup = (price - cost) * qty
-    clan = 0
-    if user and user[2]:
-        clan = round(markup * get_clan(game, pack) / 100)
-    cashback = round((markup - clan) * get_cashback(game, pack) / 100)
-    referral = round((markup - clan) * get_referral(game, pack) / 100)
-    if not user:
-        cashback = 0
-    if not user or not user[1]:
-        referral = 0
-    discount = 0
-    if promo:
-        discount = round((markup - clan - cashback - referral) * promo_percent / 100, 2)
-    total = price * qty - discount
-    pay_amount = total - pay_bonuses
-    if pay_amount <= 0:
-        con.close()
-        return err("слишком много бонусов")
-
+@app.post("/orders", response_model=OrderOut, status_code=201)
+def create_order(body: OrderIn):
+    pack_def = SETTINGS.find_pack(body.game, body.pack)
+    if pack_def is None:
+        raise ApiError(422, "unknown_pack")
+    validate_game_fields(body.fields, {"fields": SETTINGS.game_fields(body.game)})
     order_id = str(uuid.uuid4())
-    r = httpx.post(VENDOR + "/pay/invoices", json={"order_id": order_id, "amount": money(pay_amount)},
-                   headers={"Idempotency-Key": order_id}, timeout=10)
-    invoice = r.json()
-    cur.execute(
-        "insert into orders (id, user_id, game, pack, qty, fields, nickname, status, price, cost, promo, "
-        "promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url) "
-        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        (order_id, user_id, game, pack, qty, json.dumps(fields), nickname, "awaiting_payment", price, cost,
-         promo, promo_percent, total, pay_bonuses, pay_amount, invoice["id"], invoice["url"]))
-    if promo:
-        cur.execute("update promos set used = used + 1 where code = %s", (promo,))
-    if pay_bonuses:
-        cur.execute("update users set balance = balance - %s where id = %s", (pay_bonuses, user_id))
-    con.commit()
-    con.close()
-    return JSONResponse(order_json(order_id), 201)
+    with repository(DB) as tx:
+        user = tx.get_user_order_context(body.user_id) if body.user_id else None
+        if body.user_id and not user:
+            raise ApiError(422, "unknown_user")
+        if body.pay_bonuses:
+            if not body.user_id:
+                raise ApiError(422, "not_enough_bonuses")
+            BONUSES.check_available(tx, body.user_id, body.pay_bonuses)
+        if body.promo:
+            promo = tx.get_promo(body.promo)
+            if not promo:
+                raise ApiError(422, "promo_invalid")
+            if promo[2] >= promo[1]:
+                raise ApiError(409, "promo_used")
+    with repository(DB) as tx:
+        prepared = prepare_order(SETTINGS, SUPPLIERS, OrderRequest(
+            body.user_id, body.game, body.pack, body.qty, body.fields, body.promo, body.pay_bonuses),
+            user, order_id, tx.now())
+        promo_percent = 0
+        if body.promo:
+            claimed = tx.claim_promo(body.promo)
+            if not claimed:
+                raise ApiError(409, "promo_used")
+            promo_percent = claimed[0]
+        priced = price_order(SETTINGS, prepared, promo_percent, user)
+        if body.pay_bonuses:
+            tx.lock_user(body.user_id)
+        created_at = tx.now()
+        tx.insert_order(priced.order_id, priced.user_id, priced.game, priced.pack, priced.qty,
+                        priced.fields, priced.nickname, priced.price, priced.cost, priced.promo,
+                        priced.promo_percent, priced.total, priced.pay_bonuses, priced.pay_amount,
+                        None, None, priced.split, priced.sku, created_at, priced.supplier)
+        if body.pay_bonuses:
+            BONUSES.spend(tx, body.user_id, body.pay_bonuses, priced.order_id)
+    try:
+        invoice = PAYMENT.create_invoice(priced.order_id, money(priced.pay_amount))
+        with repository(DB) as tx2:
+            tx2.update_order_invoice(priced.order_id, invoice["id"], invoice["url"])
+    except Exception:
+        with repository(DB) as tx2:
+            tx2.lock_order(priced.order_id)
+            if body.pay_bonuses and body.user_id:
+                BONUSES.restore_order_bonuses(tx2, priced.order_id, body.user_id, body.pay_bonuses)
+            if body.promo:
+                tx2.restore_promo(body.promo)
+            tx2.delete_order(priced.order_id)
+        raise ApiError(503, "supplier_unavailable")
+    return order_json(priced.order_id)
 
 
-def order_json(order_id):
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select id, user_id, game, pack, qty, nickname, status, price, cost, promo, promo_percent, "
-                "total, pay_bonuses, pay_amount, delivered, pay_url from orders where id = %s", (order_id,))
-    o = cur.fetchone()
+def build_order(o) -> OrderOut | None:
     if not o:
-        con.close()
         return None
-    user = None
-    if o[1]:
-        cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (o[1],))
-        user = cur.fetchone()
-    con.close()
-    markup = (o[7] - o[8]) * o[4]
-    clan = 0
-    if user and user[2]:
-        clan = round(markup * get_clan(o[2], o[3]) / 100)
-    base = markup - clan
-    cashback = round(base * get_cashback(o[2], o[3]) / 100)
-    referral = round(base * get_referral(o[2], o[3]) / 100)
-    if not user:
-        cashback = 0
-        referral = 0
-    elif not user[1]:
-        referral = 0
-    discount = 0
-    if o[9]:
-        discount = round((base - cashback - referral) * o[10] / 100, 2)
-    shop = base - cashback - referral - discount
-    return {
-        "id": o[0],
-        "status": o[6],
-        "nickname": o[5],
-        "qty": o[4],
-        "delivered": o[14],
-        "total": money(o[11]),
-        "pay_bonuses": o[12],
-        "pay_amount": money(o[13]),
-        "pay_url": o[15],
-        "split": {"clan": clan, "cashback": cashback, "referral": referral,
-                  "discount": money(discount), "shop": money(shop)},
-    }
+    return OrderOut(
+        id=o[0],
+        status=o[2],
+        nickname=o[1],
+        qty=o[3],
+        delivered=o[4],
+        total=money(o[5]),
+        pay_bonuses=o[6],
+        pay_amount=money(o[7]),
+        pay_url=o[8],
+        split=SplitOut(clan=o[9], cashback=o[10], referral=o[11],
+                       discount=money(o[12]), shop=money(o[13])),
+    )
 
 
-@app.get("/orders/{order_id}")
+def order_json(order_id) -> OrderOut | None:
+    with repository(DB) as tx:
+        o = tx.get_order_row(order_id)
+    return build_order(o)
+
+
+@app.get("/orders/{order_id}", response_model=OrderOut)
 def get_order(order_id: str):
     o = order_json(order_id)
     if not o:
-        return err("заказ не найден", 404)
+        raise ApiError(404, "not_found")
     return o
 
 
-@app.get("/users/{user_id}/orders")
+@app.get("/users/{user_id}/orders", response_model=OrdersPageOut)
 def user_orders(user_id: str, page: int = 1, per_page: int = 20):
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select id, created_at from orders where user_id = '%s'" % user_id)
-    rows = cur.fetchall()
-    con.close()
-    rows.sort(key=lambda r: (r[1], r[0]), reverse=True)
-    items = [order_json(r[0]) for r in rows]
-    start = (page - 1) * per_page
-    return {"total": len(items), "page": page, "items": items[start:start + per_page]}
+    offset = (page - 1) * per_page
+    with repository(DB) as tx:
+        total, rows = tx.user_orders_page(user_id, per_page, offset)
+    return OrdersPageOut(total=total, page=page, items=[build_order(r) for r in rows])
 
 
-@app.get("/orders")
-def find_orders(player_id: str):
-    # для поддержки: заказы по ID игрока
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select id, fields, created_at from orders")
-    found = []
-    for r in cur.fetchall():
-        if json.loads(r[1]).get("player_id") == player_id:
-            found.append(r)
-    con.close()
-    found.sort(key=lambda r: (r[2], r[0]), reverse=True)
-    return [order_json(r[0]) for r in found[:50]]
+@app.get("/orders", response_model=list[OrderOut])
+def find_orders(request: Request):
+    values = list(request.query_params.values())
+    if not values:
+        raise ApiError(422, "bad_request")
+    with repository(DB) as tx:
+        rows = tx.find_orders_by_player(values[0], 50)
+    return [build_order(r) for r in rows]
 
 
-@app.get("/reports/sales")
+@app.get("/reports/sales", response_model=list[SalesRowOut])
 def sales_report(date_from: str = Query(alias="from"), date_to: str = Query(alias="to")):
-    # продажи по дням и играм, дни по Москве
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select game, status, total, delivered, created_at from orders")
-    rows = cur.fetchall()
-    con.close()
-    msk = timezone(timedelta(hours=3))
-    res = {}
-    for r in rows:
-        day = r[4].astimezone(msk).strftime("%Y-%m-%d")
-        if day < date_from or day > date_to:
-            continue
-        if r[1] != "completed" and r[1] != "partially_completed":
-            continue
-        if (day, r[0]) not in res:
-            res[(day, r[0])] = [0, 0, 0.0]
-        res[(day, r[0])][0] += 1
-        res[(day, r[0])][1] += r[3]
-        res[(day, r[0])][2] += r[2]
-    out = []
-    for k in sorted(res):
-        out.append({"date": k[0], "game": k[1], "orders": res[k][0], "delivered": res[k][1], "revenue": money(res[k][2])})
-    return out
+    with repository(DB) as tx:
+        rows = tx.sales_report(date_from, date_to)
+    return [
+        SalesRowOut(date=str(r[0]), game=r[1], orders=r[2], delivered=r[3], revenue=money(r[4]))
+        for r in rows
+    ]
 
 
-@app.post("/webhooks/pay")
+def accept_payment(event):
+    order_id = event["order_id"]
+    payment_id = event["payment_id"]
+    amount = Decimal(str(event["amount"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    with repository(DB) as tx:
+        now = tx.now()
+        o = tx.lock_order_for_payment(order_id)
+        if not o:
+            raise ApiError(404, "not_found")
+        if not tx.insert_payment(payment_id, order_id, amount, now):
+            return False
+        status, pay_amount, created_at, qty = o
+        accepted = False
+        if status == "awaiting_payment" and now >= created_at + timedelta(minutes=60):
+            tx.expire_locked_order(order_id)
+            tx.queue_refund(order_id, payment_id, amount, now)
+            payment_status = "refunded"
+        elif status == "awaiting_payment" and amount == Decimal(str(pay_amount)).quantize(Decimal("0.01")):
+            tx.mark_order_processing(order_id, payment_id, qty)
+            payment_status = "accepted"
+            accepted = True
+        else:
+            tx.queue_refund(order_id, payment_id, amount, now)
+            payment_status = "refunded"
+        tx.update_payment_status(payment_id, payment_status)
+        return accepted
+
+
+def retry_delay(attempts, retry_after=0.0):
+    base = min(0.5 * (2 ** max(attempts - 1, 0)), 8.0)
+    return max(base, retry_after)
+
+
+def parse_retry_after(response):
+    value = response.headers.get("Retry-After")
+    if value is None:
+        return 0.0
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        return 0.0
+
+
+def apply_supplier_events(tx, supplier_order_id):
+    events = tx.unprocessed_supplier_events(supplier_order_id)
+    if not events:
+        return
+    unit_status = None
+    for _, status in events:
+        mapped = FINAL_SUPPLIER_STATUSES.get(status)
+        if mapped:
+            unit_status = mapped
+    if unit_status:
+        tx.finish_unit_by_supplier_id(supplier_order_id, unit_status)
+    tx.mark_supplier_events_processed([event_id for event_id, _ in events])
+
+
+def close_failed_unit(tx, unit_id, order_id, error):
+    tx.lock_order(order_id)
+    if tx.finish_unit_with_lease(unit_id, WORKER_ID, "failed", error):
+        close_order_if_ready(tx, order_id)
+
+
+def is_permanent_submit_failure(response):
+    if response.status_code < 500:
+        return False
+    try:
+        detail = response.json().get("detail") or {}
+    except Exception:
+        return False
+    return isinstance(detail, dict) and detail.get("code") == "KEY_REUSED"
+
+
+def close_order_if_ready(tx, order_id):
+    o = tx.lock_order(order_id)
+    if not o or o[2] != "processing":
+        return
+    statuses = tx.order_unit_statuses(order_id)
+    if not statuses or any(status not in ("completed", "failed") for status in statuses):
+        return
+    new_status, delivered = close_order(statuses)
+    now = tx.now()
+    user_id, qty, _, pay_amount, pay_bonuses, promo, payment_id, cl, cb, rf, *_ = o
+    if delivered > 0 and user_id:
+        BONUSES.credit_order_split(tx, o, delivered)
+    if delivered < qty:
+        if payment_id:
+            tx.queue_refund(order_id, payment_id, refund_amount(pay_amount, qty, delivered), now)
+    if delivered == 0:
+        if promo:
+            tx.restore_promo(promo)
+        if pay_bonuses and user_id:
+            BONUSES.restore_order_bonuses(tx, order_id, user_id, pay_bonuses)
+    tx.finish_order(order_id, new_status, delivered)
+
+
+def supplier_by_name(name):
+    for supplier in SUPPLIERS:
+        if supplier.name == name:
+            return supplier
+    return SUPPLIERS[0]
+
+
+def submit_unit(unit):
+    unit_id, order_id, unit_index, _, _, _, sku, fields, game, pack, *_ = unit
+    if not isinstance(fields, dict):
+        fields = json.loads(fields)
+    if not sku:
+        pack_def = SETTINGS.find_pack(game, pack)
+        if pack_def is None:
+            with repository(DB) as tx:
+                close_failed_unit(tx, unit_id, order_id, "unknown_pack")
+            return
+        sku = pack_def.sku
+    with repository(DB) as tx:
+        attempts = tx.mark_unit_submitting(unit_id, WORKER_ID)
+    if attempts is None:
+        return
+    supplier = supplier_by_name(unit[10] if len(unit) > 10 else None)
+    try:
+        purchase = supplier.buy(order_id, unit_index, sku, fields)
+    except SupplierError as exc:
+        with repository(DB) as tx:
+            tx.schedule_unit(unit_id, WORKER_ID, "submitting",
+                             retry_delay(attempts, getattr(exc, "retry_after", 0.0)), str(exc)[:500])
+        return
+    with repository(DB) as tx:
+        o = tx.lock_order(order_id)
+        if not o or o[2] != "processing":
+            return
+        if not tx.record_unit_submitted(unit_id, WORKER_ID, purchase.supplier_order_id):
+            return
+        apply_supplier_events(tx, purchase.supplier_order_id)
+        close_order_if_ready(tx, order_id)
+
+
+def poll_unit(unit):
+    unit_id, order_id, _, _, supplier_order_id, attempts, *_, = unit
+    supplier = supplier_by_name(unit[10] if len(unit) > 10 else None)
+    try:
+        supplier_status = supplier.status(supplier_order_id)
+    except SupplierError as exc:
+        with repository(DB) as tx:
+            tx.schedule_unit(unit_id, WORKER_ID, "pending", retry_delay(attempts + 1),
+                             str(exc)[:500], increment_attempts=True)
+        return
+    mapped = FINAL_SUPPLIER_STATUSES.get(supplier_status)
+    if mapped:
+        with repository(DB) as tx:
+            tx.lock_order(order_id)
+            if tx.finish_unit_with_lease(unit_id, WORKER_ID, mapped):
+                tx.mark_supplier_order_events_processed(supplier_order_id)
+                close_order_if_ready(tx, order_id)
+            else:
+                tx.mark_supplier_order_events_processed(supplier_order_id)
+        return
+    with repository(DB) as tx:
+        tx.schedule_unit(unit_id, WORKER_ID, "pending", 0.5, None)
+
+
+def process_due_units():
+    for _ in range(20):
+        with repository(DB) as tx:
+            unit = tx.claim_due_unit(WORKER_ID, UNIT_LEASE_SECONDS)
+        if not unit:
+            return
+        try:
+            if unit[3] in ("new", "submitting"):
+                submit_unit(unit)
+            else:
+                poll_unit(unit)
+        except Exception as exc:
+            print("закуп штуки:", unit[1], unit[2], exc, file=sys.stderr, flush=True)
+            try:
+                with repository(DB) as tx:
+                    if unit[3] in ("new", "submitting"):
+                        tx.schedule_unit(unit[0], WORKER_ID, "submitting",
+                                         retry_delay(unit[5] + 1), f"{type(exc).__name__}: {exc}"[:500])
+                    else:
+                        tx.schedule_unit(unit[0], WORKER_ID, "pending",
+                                         retry_delay(unit[5] + 1), f"{type(exc).__name__}: {exc}"[:500],
+                                         increment_attempts=True)
+            except Exception as schedule_exc:
+                print("закуп штуки: не удалось отложить", unit[0], schedule_exc,
+                      file=sys.stderr, flush=True)
+
+
+def process_pending_refunds():
+    with repository(DB) as tx:
+        pending = tx.pending_refunds(50)
+    for refund_id, payment_id, amount, key in pending:
+        try:
+            status = PAYMENT.refund(payment_id, money(amount), key)
+        except Exception as exc:
+            print("возврат не прошёл", payment_id, exc)
+            continue
+        if 200 <= status < 300:
+            with repository(DB) as tx:
+                tx.mark_refund_done(refund_id)
+        else:
+            print("возврат не прошёл", payment_id, status)
+
+
+def expire_due_orders():
+    with repository(DB) as tx:
+        now = tx.now()
+        for (order_id,) in tx.due_order_ids(now - timedelta(minutes=60)):
+            tx.expire_locked_order(order_id)
+
+
+_worker_stop = threading.Event()
+_worker_thread = None
+_worker_lock = threading.Lock()
+
+
+def _worker_loop():
+    while not _worker_stop.is_set():
+        try:
+            expire_due_orders()
+            process_pending_refunds()
+            process_due_units()
+        except Exception as exc:
+            print("фоновая задача:", exc, file=sys.stderr, flush=True)
+        _worker_stop.wait(0.25)
+
+
+def start_workers():
+    global _worker_thread
+    with _worker_lock:
+        if _worker_thread is not None and _worker_thread.is_alive():
+            return
+        _worker_stop.clear()
+        _worker_thread = threading.Thread(target=_worker_loop, name="shop-worker", daemon=True)
+        _worker_thread.start()
+
+
+def stop_workers():
+    global _worker_thread
+    with _worker_lock:
+        thread = _worker_thread
+        _worker_thread = None
+        _worker_stop.set()
+    if thread is not None:
+        thread.join(timeout=5)
+
+
+@app.post("/webhooks/pay", response_model=OkOut)
 def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
     if not check_sign(raw, request.headers.get("X-Signature"), "PAY_WEBHOOK_SECRET"):
-        return err("плохая подпись", 401)
+        raise ApiError(401, "bad_signature")
     event = json.loads(raw)
-    con = connect()
-    cur = con.cursor()
-    cur.execute("select id, user_id, game, pack, qty, fields, status, price, cost, promo, promo_percent, "
-                "pay_bonuses, pay_amount from orders where id = %s", (event["order_id"],))
-    o = cur.fetchone()
-    if not o:
-        con.close()
-        return err("заказ не найден", 404)
-    if o[6] != "awaiting_payment":
-        con.close()
-        return {"ok": True}
-    order_id = o[0]
-    qty = o[4]
-    sku = PACKS[o[3]][1]
-
-    # закупаем у поставщика
-    delivered = 0
-    for i in range(qty):
-        r = httpx.post(VENDOR + "/v1/orders",
-                       json={"sku": sku, "fields": json.loads(o[5]), "client_ref": order_id},
-                       headers={"X-Api-Key": KEY, "Idempotency-Key": str(uuid.uuid4())}, timeout=10)
-        if r.status_code != 201:
-            print("поставщик не принял заказ", order_id, r.status_code, r.text)
-            continue
-        supplier_id = r.json()["id"]
-        status = "PENDING"
-        for _ in range(100):
-            status = httpx.get(VENDOR + "/v1/orders/" + supplier_id, headers={"X-Api-Key": KEY}).json()["status"]
-            if status in ("COMPLETED", "FAILED", "CANCELED"):
-                break
-            time.sleep(0.3)
-        if status == "COMPLETED":
-            delivered = delivered + 1
-
-    if delivered == qty:
-        new_status = "completed"
-    elif delivered > 0:
-        new_status = "partially_completed"
-    else:
-        new_status = "cancelled"
-
-    # бонусы
-    if delivered > 0 and o[1]:
-        cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (o[1],))
-        user = cur.fetchone()
-        m = (o[7] - o[8]) * qty
-        cl = 0
-        if user[2]:
-            cl = round(m * get_clan(o[2], o[3]) / 100)
-            cur.execute("update users set balance = balance + %s where id = %s", (cl * delivered // qty, user[2]))
-        cb = round((m - cl) * get_cashback(o[2], o[3]) / 100)
-        cur.execute("update users set balance = balance + %s where id = %s", (cb * delivered // qty, user[0]))
-        if user[1]:
-            rf = round((m - cl) * get_referral(o[2], o[3]) / 100)
-            cur.execute("update users set balance = balance + %s where id = %s", (rf * delivered // qty, user[1]))
-
-    # возврат
-    if delivered < qty:
-        refund = o[12] - round(o[12] * delivered / qty, 2)
-        try:
-            r = httpx.post(VENDOR + "/pay/refunds", json={"payment_id": event["payment_id"], "amount": money(refund)},
-                           headers={"Idempotency-Key": str(uuid.uuid4())}, timeout=10)
-            if r.status_code != 201:
-                print("возврат не прошёл", order_id, r.text)
-        except Exception as e:
-            print("возврат не прошёл", order_id, e)
-    if delivered == 0:
-        if o[11] and o[1]:
-            cur.execute("update users set balance = balance + %s where id = %s", (o[11], o[1]))
-        if o[9]:
-            cur.execute("update promos set used = used - 1 where code = %s", (o[9],))
-
-    cur.execute("update orders set status = %s, delivered = %s, payment_id = %s where id = %s",
-                (new_status, delivered, event["payment_id"], order_id))
-    con.commit()
-    con.close()
-    return {"ok": True}
+    accept_payment(event)
+    return OkOut(ok=True)
 
 
-@app.post("/webhooks/supplier")
+@app.post("/webhooks/supplier", response_model=OkOut)
 def supplier_webhook(request: Request, raw: bytes = Depends(raw_body)):
     if not check_sign(raw, request.headers.get("X-Signature"), "SUPPLIER_WEBHOOK_SECRET"):
-        return err("плохая подпись", 401)
-    # статус закупа узнаём сами, см. pay_webhook
-    return {"ok": True}
+        raise ApiError(401, "bad_signature")
+    event = json.loads(raw)
+    event_id = event.get("event_id")
+    supplier_order_id = event.get("order_id")
+    client_ref = event.get("client_ref")
+    status = event.get("status")
+    if not all(isinstance(value, str) and value for value in (event_id, supplier_order_id, status)):
+        return OkOut(ok=True)
+    with repository(DB) as tx:
+        inserted = tx.insert_supplier_event(
+            event_id, supplier_order_id, client_ref if isinstance(client_ref, str) else None, status)
+        if not inserted:
+            return OkOut(ok=True)
+        order_id = client_ref if isinstance(client_ref, str) else None
+        if order_id:
+            tx.lock_order(order_id)
+        ref = tx.unit_ref_by_supplier_order_id(supplier_order_id)
+        if ref:
+            _, unit_order_id = ref
+            if unit_order_id != order_id:
+                tx.lock_order(unit_order_id)
+            apply_supplier_events(tx, supplier_order_id)
+            close_order_if_ready(tx, unit_order_id)
+    return OkOut(ok=True)
 
 
 if os.getenv("TEST_MODE") == "1":
-    @app.post("/test/bonuses")
+    @app.post("/test/bonuses", response_model=OkOut)
     def test_bonuses(body: dict):
-        con = connect()
-        cur = con.cursor()
-        cur.execute("update users set balance = balance + %s where id = %s", (body["amount"], body["user_id"]))
-        con.commit()
-        con.close()
-        return {"ok": True}
+        expires_in_days = body.get("expires_in_days")
+        expires_at = None
+        if expires_in_days is not None:
+            if isinstance(expires_in_days, bool) or not isinstance(expires_in_days, (int, float)) or expires_in_days < 0:
+                raise ApiError(422, "bad_request")
+            with repository(DB) as tx:
+                expires_at = tx.now() + timedelta(days=expires_in_days)
+        BONUSES.grant(body["user_id"], body["amount"], expires_at)
+        return OkOut(ok=True)
+
+    @app.post("/test/advance", response_model=OkOut)
+    def test_advance(body: dict):
+        seconds = body.get("seconds")
+        if isinstance(seconds, bool) or not isinstance(seconds, int):
+            raise ApiError(422, "bad_request")
+        with repository(DB) as tx:
+            tx.advance_clock(seconds)
+        return OkOut(ok=True)

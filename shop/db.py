@@ -16,7 +16,7 @@ class Database:
         self._created = 0
 
     def _connect(self):
-        return psycopg.connect(self.url, connect_timeout=10)
+        return psycopg.connect(self.url, connect_timeout=10, prepare_threshold=None)
 
     def _take(self):
         deadline = time.monotonic() + self.wait_timeout

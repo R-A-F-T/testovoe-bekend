@@ -15,6 +15,7 @@ from config import ConfigError, DEFAULT_SHOP_FILE, load_config
 from db import Database
 from errors import ApiError, register_error_handlers
 from helpers import check_sign, money
+from migrations import apply_migrations
 from repository import repository, split_for_order
 from schemas import (BonusesOut, GameOut, OkOut, OrderIn, OrderOut, OrdersPageOut, SalesRowOut,
                      SplitOut, UserIn, UserOut)
@@ -41,8 +42,8 @@ async def raw_body(request: Request):
 
 @app.on_event("startup")
 def startup():
+    apply_migrations(DB, {"settings": SETTINGS})
     with repository(DB) as tx:
-        tx.create_schema()
         tx.backfill_order_snapshots(SETTINGS)
         tx.sync_promos(SETTINGS.promos)
     start_workers()
@@ -203,7 +204,7 @@ def find_orders(request: Request):
         rows = tx.all_order_fields()
     found = []
     for r in rows:
-        fields = json.loads(r[1])
+        fields = r[1] if isinstance(r[1], dict) else json.loads(r[1])
         if any(isinstance(value, str) and value == wanted for value in fields.values()):
             found.append(r)
     found.sort(key=lambda r: (r[2], r[0]), reverse=True)
@@ -223,7 +224,7 @@ def sales_report(date_from: str = Query(alias="from"), date_to: str = Query(alia
         if r[1] != "completed" and r[1] != "partially_completed":
             continue
         if (day, r[0]) not in res:
-            res[(day, r[0])] = [0, 0, 0.0]
+            res[(day, r[0])] = [0, 0, Decimal("0")]
         res[(day, r[0])][0] += 1
         res[(day, r[0])][1] += r[3]
         res[(day, r[0])][2] += r[2]
@@ -240,11 +241,11 @@ def accept_payment(event):
     amount = Decimal(str(event["amount"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     with repository(DB) as tx:
         now = tx.now()
-        if not tx.insert_payment(payment_id, order_id, amount, now):
-            return False
         o = tx.lock_order_for_payment(order_id)
         if not o:
             raise ApiError(404, "not_found")
+        if not tx.insert_payment(payment_id, order_id, amount, now):
+            return False
         status, pay_amount, created_at = o
         accepted = False
         if status == "awaiting_payment" and now >= created_at + timedelta(minutes=60):

@@ -1,6 +1,7 @@
-import json
 from contextlib import contextmanager
 from decimal import Decimal
+
+from psycopg.types.json import Jsonb
 
 from pricing import calculate_split
 
@@ -123,7 +124,7 @@ class Repository:
             "promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url, split_clan, split_cashback, "
             "split_referral, split_discount, split_shop, sku, created_at) "
             "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-            (order_id, user_id, game, pack, qty, json.dumps(fields), nickname, "awaiting_payment", price, cost,
+            (order_id, user_id, game, pack, qty, Jsonb(fields), nickname, "awaiting_payment", price, cost,
              promo, promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url,
              split.clan, split.cashback, split.referral, split.discount, split.shop, sku, created_at))
 

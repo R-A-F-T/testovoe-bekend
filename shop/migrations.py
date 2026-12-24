@@ -195,8 +195,14 @@ def _fulfillment_tables(con, context):
         processed_at timestamptz)""")
     con.execute("create index if not exists order_units_due_idx on order_units (next_attempt_at, id) "
                 "where status in ('new', 'submitting', 'pending')")
-    con.execute("create index if not exists supplier_events_unprocessed_idx "
-                "on supplier_events (supplier_order_id) where processed_at is null")
+    con.execute("""create index if not exists supplier_events_unprocessed_idx
+                on supplier_events (supplier_order_id) where processed_at is null""")
+    con.execute(
+        "insert into order_units (order_id, unit_index) "
+        "select o.id, g.unit_index from orders o cross join lateral "
+        "generate_series(0, greatest(o.qty, 1) - 1) as g(unit_index) "
+        "where o.status = 'processing' "
+        "on conflict (order_id, unit_index) do nothing")
 
 
 MIGRATIONS = (

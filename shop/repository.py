@@ -240,12 +240,12 @@ class Repository:
             "where id = %s and lease_owner = %s and status not in ('completed', 'failed')",
             (status, delay, error, 1 if increment_attempts else 0, unit_id, worker_id))
 
-    def finish_unit_with_lease(self, unit_id, worker_id, status):
+    def finish_unit_with_lease(self, unit_id, worker_id, status, error=None):
         row = self.con.execute(
-            "update order_units set status = %s, error = null, next_attempt_at = now(), "
+            "update order_units set status = %s, error = %s, next_attempt_at = now(), "
             "lease_owner = null, lease_until = null, updated_at = now() "
             "where id = %s and lease_owner = %s and status not in ('completed', 'failed') returning id",
-            (status, unit_id, worker_id)).fetchone()
+            (status, error, unit_id, worker_id)).fetchone()
         return row is not None
 
     def finish_unit_by_supplier_id(self, supplier_order_id, status):

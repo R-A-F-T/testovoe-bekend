@@ -276,6 +276,22 @@ def apply_supplier_events(tx, supplier_order_id):
     tx.mark_supplier_events_processed([event_id for event_id, _ in events])
 
 
+def close_failed_unit(tx, unit_id, order_id, error):
+    tx.lock_order(order_id)
+    if tx.finish_unit_with_lease(unit_id, WORKER_ID, "failed", error):
+        close_order_if_ready(tx, order_id)
+
+
+def is_permanent_submit_failure(response):
+    if response.status_code < 500:
+        return False
+    try:
+        detail = response.json().get("detail") or {}
+    except Exception:
+        return False
+    return isinstance(detail, dict) and detail.get("code") == "KEY_REUSED"
+
+
 def close_order_if_ready(tx, order_id):
     o = tx.lock_order(order_id)
     if not o or o[2] != "processing":
@@ -319,9 +335,7 @@ def submit_unit(unit):
         pack_def = SETTINGS.find_pack(game, pack)
         if pack_def is None:
             with repository(DB) as tx:
-                tx.lock_order(order_id)
-                tx.finish_unit_with_lease(unit_id, WORKER_ID, "failed")
-                close_order_if_ready(tx, order_id)
+                close_failed_unit(tx, unit_id, order_id, "unknown_pack")
             return
         sku = pack_def.sku
     with repository(DB) as tx:
@@ -358,6 +372,10 @@ def submit_unit(unit):
             close_order_if_ready(tx, order_id)
         return
     retry_after = parse_retry_after(r)
+    if is_permanent_submit_failure(r):
+        with repository(DB) as tx:
+            close_failed_unit(tx, unit_id, order_id, f"{r.status_code} {r.text[:200]}")
+        return
     next_status = "submitting" if r.status_code >= 500 else "new"
     with repository(DB) as tx:
         tx.schedule_unit(unit_id, WORKER_ID, next_status,
@@ -411,6 +429,18 @@ def process_due_units():
                 poll_unit(unit)
         except Exception as exc:
             print("закуп штуки:", unit[1], unit[2], exc, file=sys.stderr, flush=True)
+            try:
+                with repository(DB) as tx:
+                    if unit[3] in ("new", "submitting"):
+                        tx.schedule_unit(unit[0], WORKER_ID, "submitting",
+                                         retry_delay(unit[5] + 1), f"{type(exc).__name__}: {exc}"[:500])
+                    else:
+                        tx.schedule_unit(unit[0], WORKER_ID, "pending",
+                                         retry_delay(unit[5] + 1), f"{type(exc).__name__}: {exc}"[:500],
+                                         increment_attempts=True)
+            except Exception as schedule_exc:
+                print("закуп штуки: не удалось отложить", unit[0], schedule_exc,
+                      file=sys.stderr, flush=True)
 
 
 def process_pending_refunds():

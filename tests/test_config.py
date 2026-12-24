@@ -1,5 +1,8 @@
 import copy
 import json
+import os
+import subprocess
+import sys
 from decimal import Decimal
 from pathlib import Path
 
@@ -131,3 +134,19 @@ def test_плохой_json_пишет_строку_и_колонку(tmp_path):
 def test_нет_файла_настроек(tmp_path):
     with pytest.raises(ConfigError, match="cannot read file"):
         load_config(tmp_path / "missing.json")
+
+
+def test_плохой_файл_не_даёт_сервису_стартовать(tmp_path):
+    path = tmp_path / "bad.json"
+    path.write_text('{"games": [', encoding="utf-8")
+    env = {**os.environ, "SHOP_FILE": str(path)}
+    result = subprocess.run(
+        [sys.executable, "-c", "import main"],
+        cwd=ROOT / "shop",
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "bad.json" in result.stderr
+    assert "invalid JSON" in result.stderr

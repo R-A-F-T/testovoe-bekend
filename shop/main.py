@@ -1,6 +1,7 @@
 """Магазин игровой валюты."""
 import json
 import os
+import sys
 import time
 import uuid
 from datetime import timedelta, timezone
@@ -10,6 +11,7 @@ import httpx
 import psycopg
 from fastapi import Depends, FastAPI, Query, Request
 
+from config import ConfigError, DEFAULT_SHOP_FILE, load_config
 from errors import ApiError, register_error_handlers
 from helpers import check_sign, get_cashback, get_clan, get_referral, money
 from pricing import calculate_split
@@ -20,6 +22,12 @@ from validation import validate_game_fields
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/shop")
 VENDOR = os.getenv("VENDOR_URL", "http://127.0.0.1:9000")
 KEY = os.getenv("SUPPLIER_KEY", "test-key")
+
+try:
+    SETTINGS = load_config(os.getenv("SHOP_FILE", str(DEFAULT_SHOP_FILE)))
+except ConfigError as exc:
+    print(f"Ошибка в файле настроек: {exc}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
 
 app = FastAPI()
 register_error_handlers(app)
@@ -121,7 +129,7 @@ def startup():
 
 @app.get("/games", response_model=list[GameOut], response_model_exclude_none=True)
 def games():
-    return GAMES
+    return SETTINGS.public_games()
 
 
 @app.put("/users/{user_id}", response_model=UserOut)

@@ -1,0 +1,389 @@
+"""Магазин игровой валюты."""
+import json
+import os
+import re
+import time
+import uuid
+
+import httpx
+import psycopg
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from helpers import check_sign, get_cashback, get_clan, get_referral, money
+
+DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/shop")
+VENDOR = os.getenv("VENDOR_URL", "http://127.0.0.1:9000")
+KEY = os.getenv("SUPPLIER_KEY", "test-key")
+
+app = FastAPI()
+
+GAMES = [
+    {
+        "slug": "star-arena",
+        "title": "Star Arena",
+        "fields": [{"name": "player_id", "label": "ID игрока", "pattern": "[0-9]{6,12}"}],
+        "packs": [
+            {"id": "sa-100", "title": "100 звёзд", "price": "300.00"},
+            {"id": "sa-500", "title": "500 звёзд", "price": "704.00"},
+        ],
+    },
+    {
+        "slug": "nova-legends",
+        "title": "Nova Legends",
+        "fields": [
+            {"name": "player_id", "label": "ID игрока", "pattern": "[0-9]{6,12}"},
+            {"name": "server", "label": "Сервер", "options": ["eu", "asia"]},
+        ],
+        "packs": [
+            {"id": "nl-60", "title": "60 кристаллов", "price": "195.00"},
+            {"id": "nl-10", "title": "10 кристаллов", "price": "40.50"},
+        ],
+    },
+]
+
+# товар -> [игра, sku поставщика, цена]
+PACKS = {
+    "sa-100": ["star-arena", "SA100", 300.0],
+    "sa-500": ["star-arena", "SA500", 704.0],
+    "nl-60": ["nova-legends", "NL60", 195.0],
+    "nl-10": ["nova-legends", "NL10", 40.5],
+}
+
+
+def connect():
+    return psycopg.connect(DB_URL)
+
+
+def err(text, status=400):
+    return JSONResponse({"error": text}, status)
+
+
+async def raw_body(request: Request):
+    return await request.body()
+
+
+@app.on_event("startup")
+def startup():
+    con = connect()
+    cur = con.cursor()
+    cur.execute("""create table if not exists users (
+        id text primary key, referrer_id text, clan_inviter_id text, balance int not null default 0)""")
+    cur.execute("""create table if not exists promos (
+        code text primary key, percent int, max_uses int, used int not null default 0)""")
+    cur.execute("""create table if not exists orders (
+        id text primary key, user_id text, game text, pack text, qty int, fields text, nickname text,
+        status text, price double precision, cost double precision, promo text, promo_percent int,
+        total double precision, pay_bonuses int, pay_amount double precision,
+        delivered int not null default 0, invoice_id text, pay_url text, payment_id text,
+        created_at timestamptz default now())""")
+    for p in [("HALF", 50, 1000), ("THIRD", 33, 1000), ("LAST", 50, 1)]:
+        cur.execute("insert into promos (code, percent, max_uses) values (%s, %s, %s) on conflict do nothing", p)
+    con.commit()
+    con.close()
+
+
+@app.get("/games")
+def games():
+    return GAMES
+
+
+@app.put("/users/{user_id}")
+def put_user(user_id: str, body: dict):
+    con = connect()
+    cur = con.cursor()
+    cur.execute("select id from users where id = %s", (user_id,))
+    if cur.fetchone():
+        cur.execute("update users set referrer_id = %s, clan_inviter_id = %s where id = %s",
+                    (body.get("referrer_id"), body.get("clan_inviter_id"), user_id))
+    else:
+        cur.execute("insert into users (id, referrer_id, clan_inviter_id) values (%s, %s, %s)",
+                    (user_id, body.get("referrer_id"), body.get("clan_inviter_id")))
+    con.commit()
+    con.close()
+    return {"id": user_id}
+
+
+@app.get("/users/{user_id}/bonuses")
+def get_bonuses(user_id: str):
+    con = connect()
+    cur = con.cursor()
+    cur.execute("select balance from users where id = %s", (user_id,))
+    row = cur.fetchone()
+    con.close()
+    if not row:
+        return err("покупатель не найден", 404)
+    return {"available": row[0]}
+
+
+@app.post("/orders")
+def create_order(body: dict):
+    user_id = body.get("user_id")
+    game = body["game"]
+    pack = body["pack"]
+    qty = body["qty"]
+    fields = body["fields"]
+    promo = body.get("promo")
+    pay_bonuses = body.get("pay_bonuses") or 0
+
+    if pack not in PACKS or PACKS[pack][0] != game:
+        return err("товар не найден", 404)
+    if qty < 1 or qty > 10:
+        return err("неверное количество")
+    sku = PACKS[pack][1]
+    price = PACKS[pack][2]
+
+    # проверяем поля
+    if game == "star-arena":
+        if not re.match("[0-9]{6,12}", str(fields.get("player_id"))):
+            return err("неверный ID игрока")
+    elif game == "nova-legends":
+        if not re.match("[0-9]{6,12}", str(fields.get("player_id"))):
+            return err("неверный ID игрока")
+        if fields.get("server") not in ["eu", "asia"]:
+            return err("неверный сервер")
+
+    con = connect()
+    cur = con.cursor()
+    user = None
+    if user_id:
+        cur.execute("select id, referrer_id, clan_inviter_id, balance from users where id = %s", (user_id,))
+        user = cur.fetchone()
+        if not user:
+            con.close()
+            return err("покупатель не найден")
+    if pay_bonuses:
+        if not user or user[3] < pay_bonuses:
+            con.close()
+            return err("не хватает бонусов")
+
+    promo_percent = 0
+    if promo:
+        cur.execute("select percent, max_uses, used from promos where code = %s", (promo,))
+        p = cur.fetchone()
+        if not p:
+            con.close()
+            return err("промокод не найден")
+        if p[2] >= p[1]:
+            con.close()
+            return err("промокод уже использован")
+        promo_percent = p[0]
+
+    # спрашиваем поставщика
+    try:
+        r = httpx.get(VENDOR + "/v1/packs", headers={"X-Api-Key": KEY}, timeout=10)
+        cost = None
+        available = False
+        for p in r.json():
+            if p["sku"] == sku:
+                cost = float(p["cost"])
+                available = p["available"]
+        r = httpx.post(VENDOR + "/v1/players/check", json={"sku": sku, "fields": fields},
+                       headers={"X-Api-Key": KEY}, timeout=10)
+    except Exception:
+        con.close()
+        return err("поставщик недоступен")
+    if r.status_code == 404:
+        con.close()
+        return err("игрок не найден")
+    if r.status_code != 200:
+        con.close()
+        return err("поставщик недоступен")
+    nickname = r.json()["nickname"]
+    if not available or cost >= price:
+        con.close()
+        return err("товар сейчас нельзя купить")
+
+    # считаем скидку
+    markup = (price - cost) * qty
+    clan = 0
+    if user and user[2]:
+        clan = round(markup * get_clan(game, pack) / 100)
+    cashback = round((markup - clan) * get_cashback(game, pack) / 100)
+    referral = round((markup - clan) * get_referral(game, pack) / 100)
+    if not user:
+        cashback = 0
+    if not user or not user[1]:
+        referral = 0
+    discount = 0
+    if promo:
+        discount = round((markup - clan - cashback - referral) * promo_percent / 100, 2)
+    total = price * qty - discount
+    pay_amount = total - pay_bonuses
+    if pay_amount <= 0:
+        con.close()
+        return err("слишком много бонусов")
+
+    order_id = str(uuid.uuid4())
+    r = httpx.post(VENDOR + "/pay/invoices", json={"order_id": order_id, "amount": money(pay_amount)},
+                   headers={"Idempotency-Key": order_id}, timeout=10)
+    invoice = r.json()
+    cur.execute(
+        "insert into orders (id, user_id, game, pack, qty, fields, nickname, status, price, cost, promo, "
+        "promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url) "
+        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (order_id, user_id, game, pack, qty, json.dumps(fields), nickname, "awaiting_payment", price, cost,
+         promo, promo_percent, total, pay_bonuses, pay_amount, invoice["id"], invoice["url"]))
+    if promo:
+        cur.execute("update promos set used = used + 1 where code = %s", (promo,))
+    if pay_bonuses:
+        cur.execute("update users set balance = balance - %s where id = %s", (pay_bonuses, user_id))
+    con.commit()
+    con.close()
+    return JSONResponse(order_json(order_id), 201)
+
+
+def order_json(order_id):
+    con = connect()
+    cur = con.cursor()
+    cur.execute("select id, user_id, game, pack, qty, nickname, status, price, cost, promo, promo_percent, "
+                "total, pay_bonuses, pay_amount, delivered, pay_url from orders where id = %s", (order_id,))
+    o = cur.fetchone()
+    if not o:
+        con.close()
+        return None
+    user = None
+    if o[1]:
+        cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (o[1],))
+        user = cur.fetchone()
+    con.close()
+    markup = (o[7] - o[8]) * o[4]
+    clan = 0
+    if user and user[2]:
+        clan = round(markup * get_clan(o[2], o[3]) / 100)
+    base = markup - clan
+    cashback = round(base * get_cashback(o[2], o[3]) / 100)
+    referral = round(base * get_referral(o[2], o[3]) / 100)
+    if not user:
+        cashback = 0
+        referral = 0
+    elif not user[1]:
+        referral = 0
+    discount = 0
+    if o[9]:
+        discount = round((base - cashback - referral) * o[10] / 100, 2)
+    shop = base - cashback - referral - discount
+    return {
+        "id": o[0],
+        "status": o[6],
+        "nickname": o[5],
+        "qty": o[4],
+        "delivered": o[14],
+        "total": money(o[11]),
+        "pay_bonuses": o[12],
+        "pay_amount": money(o[13]),
+        "pay_url": o[15],
+        "split": {"clan": clan, "cashback": cashback, "referral": referral,
+                  "discount": money(discount), "shop": money(shop)},
+    }
+
+
+@app.get("/orders/{order_id}")
+def get_order(order_id: str):
+    o = order_json(order_id)
+    if not o:
+        return err("заказ не найден", 404)
+    return o
+
+
+@app.post("/webhooks/pay")
+def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
+    if not check_sign(raw, request.headers.get("X-Signature"), "PAY_WEBHOOK_SECRET"):
+        return err("плохая подпись", 401)
+    event = json.loads(raw)
+    con = connect()
+    cur = con.cursor()
+    cur.execute("select id, user_id, game, pack, qty, fields, status, price, cost, promo, promo_percent, "
+                "pay_bonuses, pay_amount from orders where id = %s", (event["order_id"],))
+    o = cur.fetchone()
+    if not o:
+        con.close()
+        return err("заказ не найден", 404)
+    if o[6] != "awaiting_payment":
+        con.close()
+        return {"ok": True}
+    order_id = o[0]
+    qty = o[4]
+    sku = PACKS[o[3]][1]
+
+    # закупаем у поставщика
+    delivered = 0
+    for i in range(qty):
+        r = httpx.post(VENDOR + "/v1/orders",
+                       json={"sku": sku, "fields": json.loads(o[5]), "client_ref": order_id},
+                       headers={"X-Api-Key": KEY, "Idempotency-Key": str(uuid.uuid4())}, timeout=10)
+        if r.status_code != 201:
+            print("поставщик не принял заказ", order_id, r.status_code, r.text)
+            continue
+        supplier_id = r.json()["id"]
+        status = "PENDING"
+        for _ in range(100):
+            status = httpx.get(VENDOR + "/v1/orders/" + supplier_id, headers={"X-Api-Key": KEY}).json()["status"]
+            if status in ("COMPLETED", "FAILED", "CANCELED"):
+                break
+            time.sleep(0.3)
+        if status == "COMPLETED":
+            delivered = delivered + 1
+
+    if delivered == qty:
+        new_status = "completed"
+    elif delivered > 0:
+        new_status = "partially_completed"
+    else:
+        new_status = "cancelled"
+
+    # бонусы
+    if delivered > 0 and o[1]:
+        cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (o[1],))
+        user = cur.fetchone()
+        m = (o[7] - o[8]) * qty
+        cl = 0
+        if user[2]:
+            cl = round(m * get_clan(o[2], o[3]) / 100)
+            cur.execute("update users set balance = balance + %s where id = %s", (cl * delivered // qty, user[2]))
+        cb = round((m - cl) * get_cashback(o[2], o[3]) / 100)
+        cur.execute("update users set balance = balance + %s where id = %s", (cb * delivered // qty, user[0]))
+        if user[1]:
+            rf = round((m - cl) * get_referral(o[2], o[3]) / 100)
+            cur.execute("update users set balance = balance + %s where id = %s", (rf * delivered // qty, user[1]))
+
+    # возврат
+    if delivered < qty:
+        refund = o[12] - round(o[12] * delivered / qty, 2)
+        try:
+            r = httpx.post(VENDOR + "/pay/refunds", json={"payment_id": event["payment_id"], "amount": money(refund)},
+                           headers={"Idempotency-Key": str(uuid.uuid4())}, timeout=10)
+            if r.status_code != 201:
+                print("возврат не прошёл", order_id, r.text)
+        except Exception as e:
+            print("возврат не прошёл", order_id, e)
+    if delivered == 0:
+        if o[11] and o[1]:
+            cur.execute("update users set balance = balance + %s where id = %s", (o[11], o[1]))
+        if o[9]:
+            cur.execute("update promos set used = used - 1 where code = %s", (o[9],))
+
+    cur.execute("update orders set status = %s, delivered = %s, payment_id = %s where id = %s",
+                (new_status, delivered, event["payment_id"], order_id))
+    con.commit()
+    con.close()
+    return {"ok": True}
+
+
+@app.post("/webhooks/supplier")
+def supplier_webhook(request: Request, raw: bytes = Depends(raw_body)):
+    if not check_sign(raw, request.headers.get("X-Signature"), "SUPPLIER_WEBHOOK_SECRET"):
+        return err("плохая подпись", 401)
+    # статус закупа узнаём сами, см. pay_webhook
+    return {"ok": True}
+
+
+if os.getenv("TEST_MODE") == "1":
+    @app.post("/test/bonuses")
+    def test_bonuses(body: dict):
+        con = connect()
+        cur = con.cursor()
+        cur.execute("update users set balance = balance + %s where id = %s", (body["amount"], body["user_id"]))
+        con.commit()
+        con.close()
+        return {"ok": True}

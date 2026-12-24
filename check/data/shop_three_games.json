@@ -1,0 +1,144 @@
+{
+  "bonus": {
+    "cashback": 1,
+    "referral": 1,
+    "clan": 5
+  },
+  "promos": [
+    {
+      "code": "HALF",
+      "percent": 50,
+      "max_uses": 1000
+    },
+    {
+      "code": "THIRD",
+      "percent": 33,
+      "max_uses": 1000
+    },
+    {
+      "code": "LAST",
+      "percent": 50,
+      "max_uses": 1
+    }
+  ],
+  "games": [
+    {
+      "slug": "star-arena",
+      "title": "Star Arena",
+      "fields": [
+        {
+          "name": "player_id",
+          "label": "ID игрока",
+          "pattern": "[0-9]{6,12}"
+        }
+      ],
+      "packs": [
+        {
+          "id": "sa-100",
+          "title": "100 звёзд",
+          "sku": "SA100",
+          "price": "300.00"
+        },
+        {
+          "id": "sa-500",
+          "title": "500 звёзд",
+          "sku": "SA500",
+          "price": "704.00",
+          "bonus": {
+            "cashback": 10,
+            "referral": 0
+          }
+        }
+      ]
+    },
+    {
+      "slug": "nova-legends",
+      "title": "Nova Legends",
+      "bonus": {
+        "cashback": 50,
+        "referral": 50
+      },
+      "fields": [
+        {
+          "name": "player_id",
+          "label": "ID игрока",
+          "pattern": "[0-9]{6,12}"
+        },
+        {
+          "name": "server",
+          "label": "Сервер",
+          "options": [
+            "eu",
+            "asia"
+          ]
+        }
+      ],
+      "packs": [
+        {
+          "id": "nl-60",
+          "title": "60 кристаллов",
+          "sku": "NL60",
+          "price": "195.00"
+        },
+        {
+          "id": "nl-10",
+          "title": "10 кристаллов",
+          "sku": "NL10",
+          "price": "40.50",
+          "bonus": {
+            "cashback": 0,
+            "referral": 0
+          }
+        }
+      ]
+    },
+    {
+      "slug": "tank-rally",
+      "title": "Tank Rally",
+      "bonus": {
+        "cashback": 20,
+        "referral": 10
+      },
+      "fields": [
+        {
+          "name": "player_id",
+          "label": "Позывной",
+          "pattern": "TR-[0-9]{5}"
+        },
+        {
+          "name": "region",
+          "label": "Регион",
+          "options": [
+            "ru",
+            "kz"
+          ]
+        },
+        {
+          "name": "platform",
+          "label": "Платформа",
+          "options": [
+            "pc",
+            "mobile"
+          ]
+        }
+      ],
+      "packs": [
+        {
+          "id": "tr-gold",
+          "title": "1000 золота",
+          "sku": "TRGOLD",
+          "price": "500.00"
+        },
+        {
+          "id": "tr-mini",
+          "title": "100 золота",
+          "sku": "TRMINI",
+          "price": "90.00",
+          "bonus": {
+            "cashback": 0
+          }
+        }
+      ]
+    }
+  ]
+}

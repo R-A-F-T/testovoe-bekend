@@ -1,0 +1,50 @@
+[
+  {
+    "sku": "SA100",
+    "cost": "200.00",
+    "fields": [
+      "player_id"
+    ]
+  },
+  {
+    "sku": "SA500",
+    "cost": "700.00",
+    "fields": [
+      "player_id"
+    ]
+  },
+  {
+    "sku": "NL60",
+    "cost": "100.00",
+    "fields": [
+      "player_id",
+      "server"
+    ]
+  },
+  {
+    "sku": "NL10",
+    "cost": "30.00",
+    "fields": [
+      "player_id",
+      "server"
+    ]
+  },
+  {
+    "sku": "TRGOLD",
+    "cost": "380.00",
+    "fields": [
+      "player_id",
+      "region",
+      "platform"
+    ]
+  },
+  {
+    "sku": "TRMINI",
+    "cost": "60.00",
+    "fields": [
+      "player_id",
+      "region",
+      "platform"
+    ]
+  }
+]

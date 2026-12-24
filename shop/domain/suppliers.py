@@ -39,6 +39,9 @@ class Supplier(Protocol):
     def offer(self, sku: str, fields: dict) -> SupplierOffer:
         ...
 
+    def lookup_player(self, sku: str, fields: dict) -> str:
+        ...
+
     def buy(self, order_id: str, unit_index: int, sku: str, fields: dict) -> Purchase:
         ...
 

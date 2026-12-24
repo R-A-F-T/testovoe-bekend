@@ -39,6 +39,15 @@ class HttpSupplier:
             raise SupplierError()
         return SupplierOffer(self.name, cost, available, r.json()["nickname"])
 
+    def lookup_player(self, sku: str, fields: dict) -> str:
+        r = _httpx.post(self.url + "/v1/players/check", json={"sku": sku, "fields": fields},
+                        headers={"X-Api-Key": self.api_key}, timeout=self.timeout)
+        if r.status_code == 404:
+            raise PlayerNotFound()
+        if r.status_code != 200:
+            raise SupplierError()
+        return r.json()["nickname"]
+
     def buy(self, order_id: str, unit_index: int, sku: str, fields: dict) -> Purchase:
         try:
             r = _httpx.post(self.url + "/v1/orders",
@@ -117,6 +126,17 @@ class SecondSupplier:
         if not body.get("found"):
             raise PlayerNotFound()
         return SupplierOffer(self.name, cost, available, body["name"])
+
+    def lookup_player(self, sku: str, fields: dict) -> str:
+        r = _httpx.post(self.url + "/accounts/lookup",
+                        json={"code": sku, "account": fields},
+                        headers=self._headers(), timeout=self.timeout)
+        if r.status_code != 200:
+            raise SupplierError()
+        body = r.json()
+        if not body.get("found"):
+            raise PlayerNotFound()
+        return body["name"]
 
     def buy(self, order_id: str, unit_index: int, sku: str, fields: dict) -> Purchase:
         ref = f"{order_id}:{unit_index}"

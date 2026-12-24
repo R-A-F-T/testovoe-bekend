@@ -92,6 +92,7 @@ def create_order(body: OrderIn):
     if pack_def is None:
         raise ApiError(422, "unknown_pack")
     validate_game_fields(body.fields, {"fields": SETTINGS.game_fields(body.game)})
+    order_id = str(uuid.uuid4())
     with repository(DB) as tx:
         user = tx.get_user_order_context(body.user_id) if body.user_id else None
         if body.user_id and not user:
@@ -106,7 +107,7 @@ def create_order(body: OrderIn):
                 raise ApiError(422, "promo_invalid")
             if promo[2] >= promo[1]:
                 raise ApiError(409, "promo_used")
-        order_id = str(uuid.uuid4())
+    with repository(DB) as tx:
         prepared = prepare_order(SETTINGS, SUPPLIERS, OrderRequest(
             body.user_id, body.game, body.pack, body.qty, body.fields, body.promo, body.pay_bonuses),
             user, order_id, tx.now())

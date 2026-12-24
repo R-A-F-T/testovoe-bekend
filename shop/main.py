@@ -94,8 +94,12 @@ def startup():
             "update orders set split_clan = %s, split_cashback = %s, split_referral = %s, "
             "split_discount = %s, split_shop = %s where id = %s",
             (s.clan, s.cashback, s.referral, s.discount, s.shop, o[0]))
-    for p in [("HALF", 50, 1000), ("THIRD", 33, 1000), ("LAST", 50, 1)]:
-        cur.execute("insert into promos (code, percent, max_uses) values (%s, %s, %s) on conflict do nothing", p)
+    for promo in SETTINGS.promos:
+        cur.execute(
+            "insert into promos (code, percent, max_uses) values (%s, %s, %s) "
+            "on conflict (code) do update set percent = excluded.percent, max_uses = excluded.max_uses",
+            (promo.code, promo.percent, promo.max_uses))
+    cur.execute("delete from promos where code <> all(%s)", ([promo.code for promo in SETTINGS.promos],))
     con.commit()
     con.close()
 

@@ -1,5 +1,8 @@
+from dataclasses import replace
+
 import psycopg
 
+from config import Promo
 from support import create_user, order_body
 
 
@@ -195,6 +198,23 @@ def test_делёж_не_меняется_при_смене_пригласивш
     assert o["split"] == {"clan": 5, "cashback": 45, "referral": 45, "discount": "0.00", "shop": "0.00"}
     api.put(f"/users/{u}", json={"referrer_id": second, "clan_inviter_id": second})
     assert api.get(f"/orders/{o['id']}").json()["split"] == o["split"]
+
+
+def test_промокоды_при_старте_сохраняют_used_и_берут_данные_из_файла(api, main_module, database_url, monkeypatch):
+    u = create_user(api)
+    r = api.post("/orders", json=order_body(u, promo="LAST"))
+    assert r.status_code == 201, r.text
+    original = main_module.SETTINGS
+    changed_promos = tuple(
+        Promo(code=p.code, percent=40 if p.code == "LAST" else p.percent,
+              max_uses=5 if p.code == "LAST" else p.max_uses)
+        for p in original.promos if p.code != "THIRD"
+    )
+    monkeypatch.setattr(main_module, "SETTINGS", replace(original, promos=changed_promos))
+    main_module.startup()
+    with psycopg.connect(database_url) as con:
+        rows = con.execute("select code, percent, max_uses, used from promos order by code").fetchall()
+    assert rows == [("HALF", 50, 1000, 0), ("LAST", 40, 5, 1)]
 
 
 def test_старые_заказы_без_разбивки_заполняются_при_старте(api, main_module, database_url):

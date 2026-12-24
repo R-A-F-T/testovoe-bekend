@@ -4,6 +4,7 @@ import os
 import time
 import uuid
 from datetime import timedelta, timezone
+from decimal import Decimal
 
 import httpx
 import psycopg
@@ -11,6 +12,7 @@ from fastapi import Depends, FastAPI, Query, Request
 
 from errors import ApiError, register_error_handlers
 from helpers import check_sign, get_cashback, get_clan, get_referral, money
+from pricing import calculate_split
 from schemas import (BonusesOut, GameOut, OkOut, OrderIn, OrderOut, OrdersPageOut, SalesRowOut,
                      SplitOut, UserIn, UserOut)
 from validation import validate_game_fields
@@ -64,6 +66,21 @@ async def raw_body(request: Request):
     return await request.body()
 
 
+def split_for_order(game, pack, price, cost, qty, promo_percent, user):
+    return calculate_split(
+        price=Decimal(str(price)),
+        cost=Decimal(str(cost)),
+        qty=qty,
+        clan_percent=Decimal(str(get_clan(game, pack))),
+        cashback_percent=Decimal(str(get_cashback(game, pack))),
+        referral_percent=Decimal(str(get_referral(game, pack))),
+        promo_percent=Decimal(str(promo_percent or 0)),
+        has_user=user is not None,
+        has_clan_inviter=bool(user and user[2]),
+        has_referrer=bool(user and user[1]),
+    )
+
+
 @app.on_event("startup")
 def startup():
     con = connect()
@@ -77,7 +94,25 @@ def startup():
         status text, price double precision, cost double precision, promo text, promo_percent int,
         total double precision, pay_bonuses int, pay_amount double precision,
         delivered int not null default 0, invoice_id text, pay_url text, payment_id text,
-        created_at timestamptz default now())""")
+        created_at timestamptz default now(), split_clan int, split_cashback int, split_referral int,
+        split_discount numeric(14,2), split_shop numeric(14,2))""")
+    cur.execute("""alter table orders
+        add column if not exists split_clan int,
+        add column if not exists split_cashback int,
+        add column if not exists split_referral int,
+        add column if not exists split_discount numeric(14,2),
+        add column if not exists split_shop numeric(14,2)""")
+    cur.execute("select id, user_id, game, pack, qty, price, cost, promo_percent from orders where split_clan is null")
+    for o in cur.fetchall():
+        user = None
+        if o[1]:
+            cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (o[1],))
+            user = cur.fetchone()
+        s = split_for_order(o[2], o[3], o[5], o[6], o[4], o[7], user)
+        cur.execute(
+            "update orders set split_clan = %s, split_cashback = %s, split_referral = %s, "
+            "split_discount = %s, split_shop = %s where id = %s",
+            (s.clan, s.cashback, s.referral, s.discount, s.shop, o[0]))
     for p in [("HALF", 50, 1000), ("THIRD", 33, 1000), ("LAST", 50, 1)]:
         cur.execute("insert into promos (code, percent, max_uses) values (%s, %s, %s) on conflict do nothing", p)
     con.commit()
@@ -127,7 +162,7 @@ def create_order(body: OrderIn):
     if pack not in PACKS or PACKS[pack][0] != game:
         raise ApiError(422, "unknown_pack")
     sku = PACKS[pack][1]
-    price = PACKS[pack][2]
+    price = Decimal(str(PACKS[pack][2]))
     validate_game_fields(fields, GAME_BY_SLUG[game])
 
     with connect() as con:
@@ -159,7 +194,7 @@ def create_order(body: OrderIn):
             available = False
             for p in r.json():
                 if p["sku"] == sku:
-                    cost = float(p["cost"])
+                    cost = Decimal(str(p["cost"]))
                     available = p["available"]
             r = httpx.post(VENDOR + "/v1/players/check", json={"sku": sku, "fields": fields},
                            headers={"X-Api-Key": KEY}, timeout=10)
@@ -173,21 +208,8 @@ def create_order(body: OrderIn):
         if not available or cost >= price:
             raise ApiError(409, "cannot_sell")
 
-        # считаем скидку
-        markup = (price - cost) * qty
-        clan = 0
-        if user and user[2]:
-            clan = round(markup * get_clan(game, pack) / 100)
-        cashback = round((markup - clan) * get_cashback(game, pack) / 100)
-        referral = round((markup - clan) * get_referral(game, pack) / 100)
-        if not user:
-            cashback = 0
-        if not user or not user[1]:
-            referral = 0
-        discount = 0
-        if promo:
-            discount = round((markup - clan - cashback - referral) * promo_percent / 100, 2)
-        total = price * qty - discount
+        split = split_for_order(game, pack, price, cost, qty, promo_percent, user)
+        total = price * qty - split.discount
         pay_amount = total - pay_bonuses
         if pay_amount <= 0:
             raise ApiError(422, "too_many_bonuses")
@@ -198,10 +220,12 @@ def create_order(body: OrderIn):
         invoice = r.json()
         cur.execute(
             "insert into orders (id, user_id, game, pack, qty, fields, nickname, status, price, cost, promo, "
-            "promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url) "
-            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "promo_percent, total, pay_bonuses, pay_amount, invoice_id, pay_url, split_clan, split_cashback, "
+            "split_referral, split_discount, split_shop) "
+            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (order_id, user_id, game, pack, qty, json.dumps(fields), nickname, "awaiting_payment", price, cost,
-             promo, promo_percent, total, pay_bonuses, pay_amount, invoice["id"], invoice["url"]))
+             promo, promo_percent, total, pay_bonuses, pay_amount, invoice["id"], invoice["url"],
+             split.clan, split.cashback, split.referral, split.discount, split.shop))
         if promo:
             cur.execute("update promos set used = used + 1 where code = %s", (promo,))
         if pay_bonuses:
@@ -212,42 +236,24 @@ def create_order(body: OrderIn):
 def order_json(order_id) -> OrderOut | None:
     with connect() as con:
         cur = con.cursor()
-        cur.execute("select id, user_id, game, pack, qty, nickname, status, price, cost, promo, promo_percent, "
-                    "total, pay_bonuses, pay_amount, delivered, pay_url from orders where id = %s", (order_id,))
+        cur.execute("select id, nickname, status, qty, delivered, total, pay_bonuses, pay_amount, pay_url, "
+                    "split_clan, split_cashback, split_referral, split_discount, split_shop "
+                    "from orders where id = %s", (order_id,))
         o = cur.fetchone()
         if not o:
             return None
-        user = None
-        if o[1]:
-            cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (o[1],))
-            user = cur.fetchone()
-    markup = (o[7] - o[8]) * o[4]
-    clan = 0
-    if user and user[2]:
-        clan = round(markup * get_clan(o[2], o[3]) / 100)
-    base = markup - clan
-    cashback = round(base * get_cashback(o[2], o[3]) / 100)
-    referral = round(base * get_referral(o[2], o[3]) / 100)
-    if not user:
-        cashback = 0
-        referral = 0
-    elif not user[1]:
-        referral = 0
-    discount = 0
-    if o[9]:
-        discount = round((base - cashback - referral) * o[10] / 100, 2)
-    shop = base - cashback - referral - discount
     return OrderOut(
         id=o[0],
-        status=o[6],
-        nickname=o[5],
-        qty=o[4],
-        delivered=o[14],
-        total=money(o[11]),
-        pay_bonuses=o[12],
-        pay_amount=money(o[13]),
-        pay_url=o[15],
-        split=SplitOut(clan=clan, cashback=cashback, referral=referral, discount=money(discount), shop=money(shop)),
+        status=o[2],
+        nickname=o[1],
+        qty=o[3],
+        delivered=o[4],
+        total=money(o[5]),
+        pay_bonuses=o[6],
+        pay_amount=money(o[7]),
+        pay_url=o[8],
+        split=SplitOut(clan=o[9], cashback=o[10], referral=o[11],
+                       discount=money(o[12]), shop=money(o[13])),
     )
 
 
@@ -321,7 +327,8 @@ def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
     con = connect()
     cur = con.cursor()
     cur.execute("select id, user_id, game, pack, qty, fields, status, price, cost, promo, promo_percent, "
-                "pay_bonuses, pay_amount from orders where id = %s", (event["order_id"],))
+                "pay_bonuses, pay_amount, split_clan, split_cashback, split_referral "
+                "from orders where id = %s", (event["order_id"],))
     o = cur.fetchone()
     if not o:
         con.close()
@@ -359,19 +366,15 @@ def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
     else:
         new_status = "cancelled"
 
-    # бонусы
     if delivered > 0 and o[1]:
         cur.execute("select id, referrer_id, clan_inviter_id from users where id = %s", (o[1],))
         user = cur.fetchone()
-        m = (o[7] - o[8]) * qty
-        cl = 0
-        if user[2]:
-            cl = round(m * get_clan(o[2], o[3]) / 100)
+        cl, cb, rf = o[13], o[14], o[15]
+        if user[2] and cl:
             cur.execute("update users set balance = balance + %s where id = %s", (cl * delivered // qty, user[2]))
-        cb = round((m - cl) * get_cashback(o[2], o[3]) / 100)
-        cur.execute("update users set balance = balance + %s where id = %s", (cb * delivered // qty, user[0]))
-        if user[1]:
-            rf = round((m - cl) * get_referral(o[2], o[3]) / 100)
+        if cb:
+            cur.execute("update users set balance = balance + %s where id = %s", (cb * delivered // qty, user[0]))
+        if user[1] and rf:
             cur.execute("update users set balance = balance + %s where id = %s", (rf * delivered // qty, user[1]))
 
     # возврат

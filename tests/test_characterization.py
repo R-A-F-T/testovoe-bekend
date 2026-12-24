@@ -1,3 +1,5 @@
+import psycopg
+
 from support import create_user, order_body
 
 
@@ -169,10 +171,29 @@ def test_неизвестная_игра_или_чужой_товар(api):
         assert (r.status_code, r.json()) == (422, {"code": "unknown_pack"}), (game, pack)
 
 
-def test_делёж_старого_заказа_пересчитывается_сейчас_при_смене_пригласившего(api):
+def test_делёж_заказа_не_меняется_при_смене_пригласившего(api):
     u = create_user(api)
     o = api.post("/orders", json=order_body(u)).json()
     assert o["split"]["referral"] == 0
     friend = create_user(api)
     api.put(f"/users/{u}", json={"referrer_id": friend, "clan_inviter_id": None})
-    assert api.get(f"/orders/{o['id']}").json()["split"]["referral"] == 1
+    assert api.get(f"/orders/{o['id']}").json()["split"] == o["split"]
+
+
+def test_делёж_не_меняется_при_смене_пригласившего_на_другого(api):
+    first, second = create_user(api), create_user(api)
+    u = create_user(api, referrer_id=first, clan_inviter_id=first)
+    o = api.post("/orders", json=order_body(u, game="nova-legends", pack="nl-60")).json()
+    assert o["split"] == {"clan": 5, "cashback": 45, "referral": 45, "discount": "0.00", "shop": "0.00"}
+    api.put(f"/users/{u}", json={"referrer_id": second, "clan_inviter_id": second})
+    assert api.get(f"/orders/{o['id']}").json()["split"] == o["split"]
+
+
+def test_старые_заказы_без_разбивки_заполняются_при_старте(api, main_module, database_url):
+    u = create_user(api, referrer_id=create_user(api))
+    o = api.post("/orders", json=order_body(u, promo="HALF")).json()
+    with psycopg.connect(database_url, autocommit=True) as con:
+        con.execute("update orders set split_clan = null, split_cashback = null, split_referral = null, "
+                    "split_discount = null, split_shop = null where id = %s", (o["id"],))
+    main_module.startup()
+    assert api.get(f"/orders/{o['id']}").json()["split"] == o["split"]

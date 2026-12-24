@@ -40,6 +40,7 @@ def database_url():
 @pytest.fixture(scope="session")
 def main_module(database_url):
     os.environ.setdefault("TEST_MODE", "1")
+    os.environ.setdefault("SHOP_FILE", str(ROOT / "shop.json"))
     os.environ.setdefault("VENDOR_URL", "http://127.0.0.1:9000")
     os.environ.setdefault("SUPPLIER_KEY", "test-key")
     os.environ.setdefault("PAY_WEBHOOK_SECRET", "pay-secret")

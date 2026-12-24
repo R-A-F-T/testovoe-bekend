@@ -3,7 +3,6 @@ import json
 import os
 import sys
 import threading
-import time
 import uuid
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -24,6 +23,10 @@ from validation import validate_game_fields
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/shop")
 VENDOR = os.getenv("VENDOR_URL", "http://127.0.0.1:9000")
 KEY = os.getenv("SUPPLIER_KEY", "test-key")
+WORKER_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+UNIT_LEASE_SECONDS = 8
+UNIT_HTTP_TIMEOUT = 5
+FINAL_SUPPLIER_STATUSES = {"COMPLETED": "completed", "FAILED": "failed", "CANCELED": "failed"}
 
 try:
     SETTINGS = load_config(os.getenv("SHOP_FILE", str(DEFAULT_SHOP_FILE)))
@@ -227,14 +230,14 @@ def accept_payment(event):
             raise ApiError(404, "not_found")
         if not tx.insert_payment(payment_id, order_id, amount, now):
             return False
-        status, pay_amount, created_at = o
+        status, pay_amount, created_at, qty = o
         accepted = False
         if status == "awaiting_payment" and now >= created_at + timedelta(minutes=60):
             tx.expire_locked_order(order_id)
             tx.queue_refund(order_id, payment_id, amount, now)
             payment_status = "refunded"
         elif status == "awaiting_payment" and amount == Decimal(str(pay_amount)).quantize(Decimal("0.01")):
-            tx.mark_order_processing(order_id, payment_id)
+            tx.mark_order_processing(order_id, payment_id, qty)
             payment_status = "accepted"
             accepted = True
         else:
@@ -244,78 +247,170 @@ def accept_payment(event):
         return accepted
 
 
-def fulfill_order(order_id):
-    with repository(DB) as tx:
-        o = tx.get_order_for_fulfill(order_id)
-    if not o or o[4] != "processing":
+def retry_delay(attempts, retry_after=0.0):
+    base = min(0.5 * (2 ** max(attempts - 1, 0)), 8.0)
+    return max(base, retry_after)
+
+
+def parse_retry_after(response):
+    value = response.headers.get("Retry-After")
+    if value is None:
+        return 0.0
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        return 0.0
+
+
+def apply_supplier_events(tx, supplier_order_id):
+    events = tx.unprocessed_supplier_events(supplier_order_id)
+    if not events:
         return
-    game, pack, qty, fields, _, sku = o
+    unit_status = None
+    for _, status in events:
+        mapped = FINAL_SUPPLIER_STATUSES.get(status)
+        if mapped:
+            unit_status = mapped
+    if unit_status:
+        tx.finish_unit_by_supplier_id(supplier_order_id, unit_status)
+    tx.mark_supplier_events_processed([event_id for event_id, _ in events])
+
+
+def close_order_if_ready(tx, order_id):
+    o = tx.lock_order(order_id)
+    if not o or o[2] != "processing":
+        return
+    statuses = tx.order_unit_statuses(order_id)
+    if not statuses or any(status not in ("completed", "failed") for status in statuses):
+        return
+    delivered = sum(1 for status in statuses if status == "completed")
+    now = tx.now()
+    user_id, qty, _, pay_amount, pay_bonuses, promo, payment_id, cl, cb, rf = o
+    if delivered == qty:
+        new_status = "completed"
+    elif delivered > 0:
+        new_status = "partially_completed"
+    else:
+        new_status = "cancelled"
+    if delivered > 0 and user_id:
+        user = tx.get_user_relations(user_id)
+        if user:
+            if user[2] and cl:
+                tx.add_balance(user[2], cl * delivered // qty)
+            if cb:
+                tx.add_balance(user[0], cb * delivered // qty)
+            if user[1] and rf:
+                tx.add_balance(user[1], rf * delivered // qty)
+    if delivered < qty:
+        paid = Decimal(str(pay_amount)).quantize(Decimal("0.01"))
+        back = (paid * delivered / qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if payment_id:
+            tx.queue_refund(order_id, payment_id, paid - back, now)
+    if delivered == 0:
+        tx.restore_order_resources(user_id, promo, pay_bonuses)
+    tx.finish_order(order_id, new_status, delivered)
+
+
+def submit_unit(unit):
+    unit_id, order_id, unit_index, _, _, _, sku, fields, game, pack = unit
+    if not isinstance(fields, dict):
+        fields = json.loads(fields)
     if not sku:
         pack_def = SETTINGS.find_pack(game, pack)
         if pack_def is None:
-            raise ApiError(409, "cannot_sell")
+            with repository(DB) as tx:
+                tx.lock_order(order_id)
+                tx.finish_unit_with_lease(unit_id, WORKER_ID, "failed")
+                close_order_if_ready(tx, order_id)
+            return
         sku = pack_def.sku
-    fields = fields if isinstance(fields, dict) else json.loads(fields)
-    delivered = 0
-    for i in range(qty):
+    with repository(DB) as tx:
+        attempts = tx.mark_unit_submitting(unit_id, WORKER_ID)
+    if attempts is None:
+        return
+    try:
         r = httpx.post(VENDOR + "/v1/orders",
                        json={"sku": sku, "fields": fields, "client_ref": order_id},
-                       headers={"X-Api-Key": KEY, "Idempotency-Key": f"{order_id}:{i}"}, timeout=10)
-        if r.status_code != 201:
-            print("поставщик не принял заказ", order_id, r.status_code, r.text)
-            continue
-        supplier_id = r.json()["id"]
-        status = "PENDING"
-        for _ in range(100):
-            status = httpx.get(VENDOR + "/v1/orders/" + supplier_id, headers={"X-Api-Key": KEY}).json()["status"]
-            if status in ("COMPLETED", "FAILED", "CANCELED"):
-                break
-            time.sleep(0.3)
-        if status == "COMPLETED":
-            delivered = delivered + 1
-    close_order(order_id, delivered)
-
-
-def process_processing_orders():
-    with repository(DB) as tx:
-        order_ids = tx.processing_order_ids(50)
-    for (order_id,) in order_ids:
+                       headers={"X-Api-Key": KEY, "Idempotency-Key": f"{order_id}:{unit_index}"},
+                       timeout=UNIT_HTTP_TIMEOUT)
+    except Exception as exc:
+        with repository(DB) as tx:
+            tx.schedule_unit(unit_id, WORKER_ID, "submitting", retry_delay(attempts),
+                             f"{type(exc).__name__}: {exc}"[:500])
+        return
+    if 200 <= r.status_code < 300:
         try:
-            fulfill_order(order_id)
-        except Exception as exc:
-            print("закуп не прошёл", order_id, exc, file=sys.stderr, flush=True)
-
-
-def close_order(order_id, delivered):
-    with repository(DB) as tx:
-        now = tx.now()
-        o = tx.lock_order_for_close(order_id)
-        if not o or o[2] != "processing":
+            supplier_order_id = r.json()["id"]
+        except Exception:
+            supplier_order_id = None
+        if not isinstance(supplier_order_id, str) or not supplier_order_id:
+            with repository(DB) as tx:
+                tx.schedule_unit(unit_id, WORKER_ID, "submitting", retry_delay(attempts),
+                                 f"bad supplier response: {r.text[:200]}")
             return
-        user_id, qty, _, pay_amount, pay_bonuses, promo, payment_id, cl, cb, rf = o
-        if delivered == qty:
-            new_status = "completed"
-        elif delivered > 0:
-            new_status = "partially_completed"
-        else:
-            new_status = "cancelled"
-        if delivered > 0 and user_id:
-            user = tx.get_user_relations(user_id)
-            if user:
-                if user[2] and cl:
-                    tx.add_balance(user[2], cl * delivered // qty)
-                if cb:
-                    tx.add_balance(user[0], cb * delivered // qty)
-                if user[1] and rf:
-                    tx.add_balance(user[1], rf * delivered // qty)
-        if delivered < qty:
-            paid = Decimal(str(pay_amount)).quantize(Decimal("0.01"))
-            back = (paid * delivered / qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            if payment_id:
-                tx.queue_refund(order_id, payment_id, paid - back, now)
-        if delivered == 0:
-            tx.restore_order_resources(user_id, promo, pay_bonuses)
-        tx.finish_order(order_id, new_status, delivered)
+        with repository(DB) as tx:
+            o = tx.lock_order(order_id)
+            if not o or o[2] != "processing":
+                return
+            if not tx.record_unit_submitted(unit_id, WORKER_ID, supplier_order_id):
+                return
+            apply_supplier_events(tx, supplier_order_id)
+            close_order_if_ready(tx, order_id)
+        return
+    retry_after = parse_retry_after(r)
+    next_status = "submitting" if r.status_code >= 500 else "new"
+    with repository(DB) as tx:
+        tx.schedule_unit(unit_id, WORKER_ID, next_status,
+                         retry_delay(attempts, retry_after), f"{r.status_code} {r.text[:200]}")
+
+
+def poll_unit(unit):
+    unit_id, order_id, _, _, supplier_order_id, attempts, _, _, _, _ = unit
+    try:
+        r = httpx.get(VENDOR + "/v1/orders/" + supplier_order_id,
+                      headers={"X-Api-Key": KEY}, timeout=UNIT_HTTP_TIMEOUT)
+    except Exception as exc:
+        with repository(DB) as tx:
+            tx.schedule_unit(unit_id, WORKER_ID, "pending", retry_delay(attempts + 1),
+                             f"{type(exc).__name__}: {exc}"[:500], increment_attempts=True)
+        return
+    if 200 <= r.status_code < 300:
+        try:
+            supplier_status = r.json()["status"]
+        except Exception:
+            supplier_status = None
+        mapped = FINAL_SUPPLIER_STATUSES.get(supplier_status)
+        if mapped:
+            with repository(DB) as tx:
+                tx.lock_order(order_id)
+                if tx.finish_unit_with_lease(unit_id, WORKER_ID, mapped):
+                    tx.mark_supplier_order_events_processed(supplier_order_id)
+                    close_order_if_ready(tx, order_id)
+                else:
+                    tx.mark_supplier_order_events_processed(supplier_order_id)
+            return
+        with repository(DB) as tx:
+            tx.schedule_unit(unit_id, WORKER_ID, "pending", 0.5, None)
+        return
+    retry_after = parse_retry_after(r)
+    with repository(DB) as tx:
+        tx.schedule_unit(unit_id, WORKER_ID, "pending", retry_delay(attempts + 1, retry_after),
+                         f"{r.status_code} {r.text[:200]}", increment_attempts=True)
+
+
+def process_due_units():
+    for _ in range(20):
+        with repository(DB) as tx:
+            unit = tx.claim_due_unit(WORKER_ID, UNIT_LEASE_SECONDS)
+        if not unit:
+            return
+        try:
+            if unit[3] in ("new", "submitting"):
+                submit_unit(unit)
+            else:
+                poll_unit(unit)
+        except Exception as exc:
+            print("закуп штуки:", unit[1], unit[2], exc, file=sys.stderr, flush=True)
 
 
 def process_pending_refunds():
@@ -353,7 +448,7 @@ def _worker_loop():
         try:
             expire_due_orders()
             process_pending_refunds()
-            process_processing_orders()
+            process_due_units()
         except Exception as exc:
             print("фоновая задача:", exc, file=sys.stderr, flush=True)
         _worker_stop.wait(0.25)
@@ -392,6 +487,28 @@ def pay_webhook(request: Request, raw: bytes = Depends(raw_body)):
 def supplier_webhook(request: Request, raw: bytes = Depends(raw_body)):
     if not check_sign(raw, request.headers.get("X-Signature"), "SUPPLIER_WEBHOOK_SECRET"):
         raise ApiError(401, "bad_signature")
+    event = json.loads(raw)
+    event_id = event.get("event_id")
+    supplier_order_id = event.get("order_id")
+    client_ref = event.get("client_ref")
+    status = event.get("status")
+    if not all(isinstance(value, str) and value for value in (event_id, supplier_order_id, status)):
+        return OkOut(ok=True)
+    with repository(DB) as tx:
+        inserted = tx.insert_supplier_event(
+            event_id, supplier_order_id, client_ref if isinstance(client_ref, str) else None, status)
+        if not inserted:
+            return OkOut(ok=True)
+        order_id = client_ref if isinstance(client_ref, str) else None
+        if order_id:
+            tx.lock_order(order_id)
+        ref = tx.unit_ref_by_supplier_order_id(supplier_order_id)
+        if ref:
+            _, unit_order_id = ref
+            if unit_order_id != order_id:
+                tx.lock_order(unit_order_id)
+            apply_supplier_events(tx, supplier_order_id)
+            close_order_if_ready(tx, unit_order_id)
     return OkOut(ok=True)
 
 

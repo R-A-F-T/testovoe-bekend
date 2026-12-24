@@ -15,6 +15,7 @@ class FakeVendor:
         self.down = False
         self.calls: list[tuple] = []
         self.finals: list[str] = []
+        self.answers: list[str] = []
         self.orders: dict[str, dict] = {}
         self.order_keys: dict[str, str] = {}
         self.refunds: list[dict] = []
@@ -57,12 +58,19 @@ class FakeVendor:
             fingerprint = json.dumps(body, sort_keys=True)
             if key in self.order_keys:
                 return httpx.Response(201, json=self.orders[self.order_keys[key]])
+            answer = self.answers.pop(0) if self.answers else "ok"
+            if answer == "rate_limit":
+                return httpx.Response(429, headers={"Retry-After": "1"}, json={"detail": {"code": "RATE_LIMIT"}})
+            if answer == "error_not_created":
+                return httpx.Response(503, json={"detail": {"code": "TEMPORARY_ERROR"}})
             order_id = f"supplier-{uuid.uuid4().hex[:8]}"
             final = self.finals.pop(0) if self.finals else "COMPLETED"
             order = {"id": order_id, "client_ref": body.get("client_ref"), "sku": body.get("sku"),
                      "fields": body.get("fields"), "status": final}
             self.orders[order_id] = order
             self.order_keys[key] = order_id
+            if answer == "error_created":
+                return httpx.Response(504, json={"detail": {"code": "TIMEOUT"}})
             return httpx.Response(201, json={"id": order_id, "status": "PENDING"})
         if path == "/pay/refunds":
             self.refund_calls += 1
@@ -117,4 +125,14 @@ def pay_webhook(api, order_id, amount, payment_id="payment-1", secret="pay-secre
     raw = json.dumps(event).encode()
     sign = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
     return api.post("/webhooks/pay", content=raw,
+                    headers={"Content-Type": "application/json", "X-Signature": sign})
+
+
+def supplier_webhook(api, supplier_order_id, client_ref, status="COMPLETED", event_id=None,
+                     secret="supplier-secret"):
+    event = {"event_id": event_id or f"event-{uuid.uuid4().hex[:8]}",
+             "order_id": supplier_order_id, "client_ref": client_ref, "status": status}
+    raw = json.dumps(event).encode()
+    sign = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    return api.post("/webhooks/supplier", content=raw,
                     headers={"Content-Type": "application/json", "X-Signature": sign})

@@ -139,10 +139,11 @@ def test_истечение_возвращает_бонусы_и_промоко�
 
 def test_необработанный_возврат_подхватывается_после_перезапуска(api, main_module, vendor):
     main_module.stop_workers()
-    vendor.finals = ["FAILED"]
     o = api.post("/orders", json=order_body(create_user(api))).json()
     assert pay_webhook(api, o["id"], o["pay_amount"]).status_code == 200
-    main_module.fulfill_order(o["id"])
+    with main_module.repository(main_module.DB) as tx:
+        tx.con.execute("update order_units set status = 'failed' where order_id = %s", (o["id"],))
+        main_module.close_order_if_ready(tx, o["id"])
     assert api.get(f"/orders/{o['id']}").json()["status"] == "cancelled"
     assert vendor.refunds == []
     main_module.startup()

@@ -173,23 +173,117 @@ class Repository:
 
     def lock_order_for_payment(self, order_id):
         return self.con.execute(
-            "select status, pay_amount, created_at from orders where id = %s for update", (order_id,)
+            "select status, pay_amount, created_at, qty from orders where id = %s for update", (order_id,)
         ).fetchone()
 
-    def mark_order_processing(self, order_id, payment_id):
+    def mark_order_processing(self, order_id, payment_id, qty):
         self.con.execute("update orders set status = 'processing', payment_id = %s where id = %s",
                          (payment_id, order_id))
+        self.con.execute(
+            "insert into order_units (order_id, unit_index) "
+            "select %s, g.unit_index from generate_series(0, %s - 1) as g(unit_index) "
+            "on conflict (order_id, unit_index) do nothing", (order_id, qty))
 
-    def get_order_for_fulfill(self, order_id):
-        return self.con.execute(
-            "select game, pack, qty, fields, status, sku from orders where id = %s", (order_id,)
-        ).fetchone()
-
-    def lock_order_for_close(self, order_id):
+    def lock_order(self, order_id):
         return self.con.execute(
             "select user_id, qty, status, pay_amount, pay_bonuses, promo, payment_id, "
             "split_clan, split_cashback, split_referral from orders where id = %s for update", (order_id,)
         ).fetchone()
+
+    def order_unit_statuses(self, order_id):
+        return [row[0] for row in self.con.execute(
+            "select status from order_units where order_id = %s", (order_id,)).fetchall()]
+
+    def claim_due_unit(self, worker_id, lease_seconds):
+        return self.con.execute(
+            """with next_unit as (
+                select u.id
+                from order_units u
+                join orders o on o.id = u.order_id
+                where u.status in ('new', 'submitting', 'pending')
+                  and o.status = 'processing'
+                  and u.next_attempt_at <= now()
+                  and (u.lease_until is null or u.lease_until <= now())
+                order by u.next_attempt_at, u.id
+                limit 1
+                for update of u skip locked)
+            update order_units u
+            set lease_owner = %s,
+                lease_until = now() + (%s * interval '1 second'),
+                updated_at = now()
+            from next_unit n, orders o
+            where u.id = n.id and o.id = u.order_id
+            returning u.id, u.order_id, u.unit_index, u.status, u.supplier_order_id,
+                      u.attempts, o.sku, o.fields, o.game, o.pack""",
+            (worker_id, lease_seconds)).fetchone()
+
+    def mark_unit_submitting(self, unit_id, worker_id):
+        row = self.con.execute(
+            "update order_units set status = 'submitting', attempts = attempts + 1, updated_at = now() "
+            "where id = %s and lease_owner = %s and status in ('new', 'submitting') returning attempts",
+            (unit_id, worker_id)).fetchone()
+        return row[0] if row else None
+
+    def record_unit_submitted(self, unit_id, worker_id, supplier_order_id):
+        row = self.con.execute(
+            "update order_units set supplier_order_id = %s, status = 'pending', error = null, "
+            "next_attempt_at = now(), lease_owner = null, lease_until = null, updated_at = now() "
+            "where id = %s and lease_owner = %s and status in ('new', 'submitting') returning id",
+            (supplier_order_id, unit_id, worker_id)).fetchone()
+        return row is not None
+
+    def schedule_unit(self, unit_id, worker_id, status, delay, error, increment_attempts=False):
+        self.con.execute(
+            "update order_units set status = %s, next_attempt_at = now() + (%s * interval '1 second'), "
+            "error = %s, lease_owner = null, lease_until = null, updated_at = now(), "
+            "attempts = attempts + %s "
+            "where id = %s and lease_owner = %s and status not in ('completed', 'failed')",
+            (status, delay, error, 1 if increment_attempts else 0, unit_id, worker_id))
+
+    def finish_unit_with_lease(self, unit_id, worker_id, status):
+        row = self.con.execute(
+            "update order_units set status = %s, error = null, next_attempt_at = now(), "
+            "lease_owner = null, lease_until = null, updated_at = now() "
+            "where id = %s and lease_owner = %s and status not in ('completed', 'failed') returning id",
+            (status, unit_id, worker_id)).fetchone()
+        return row is not None
+
+    def finish_unit_by_supplier_id(self, supplier_order_id, status):
+        row = self.con.execute(
+            "update order_units set status = %s, error = null, next_attempt_at = now(), "
+            "lease_owner = null, lease_until = null, updated_at = now() "
+            "where supplier_order_id = %s and status not in ('completed', 'failed') returning id",
+            (status, supplier_order_id)).fetchone()
+        return row is not None
+
+    def unit_ref_by_supplier_order_id(self, supplier_order_id):
+        return self.con.execute(
+            "select id, order_id from order_units where supplier_order_id = %s", (supplier_order_id,)
+        ).fetchone()
+
+    def insert_supplier_event(self, event_id, supplier_order_id, client_ref, status):
+        row = self.con.execute(
+            "insert into supplier_events (event_id, supplier_order_id, client_ref, status) "
+            "values (%s, %s, %s, %s) on conflict (event_id) do nothing returning event_id",
+            (event_id, supplier_order_id, client_ref, status)).fetchone()
+        return row is not None
+
+    def unprocessed_supplier_events(self, supplier_order_id):
+        return self.con.execute(
+            "select event_id, status from supplier_events "
+            "where supplier_order_id = %s and processed_at is null "
+            "order by received_at, event_id", (supplier_order_id,)).fetchall()
+
+    def mark_supplier_events_processed(self, event_ids):
+        if event_ids:
+            self.con.execute(
+                "update supplier_events set processed_at = now() "
+                "where event_id = any(%s) and processed_at is null", (list(event_ids),))
+
+    def mark_supplier_order_events_processed(self, supplier_order_id):
+        self.con.execute(
+            "update supplier_events set processed_at = now() "
+            "where supplier_order_id = %s and processed_at is null", (supplier_order_id,))
 
     def finish_order(self, order_id, status, delivered):
         self.con.execute("update orders set status = %s, delivered = %s where id = %s",
@@ -223,11 +317,6 @@ class Repository:
         return self.con.execute(
             "select id from orders where status = 'awaiting_payment' and created_at <= %s "
             "for update skip locked", (cutoff,)).fetchall()
-
-    def processing_order_ids(self, limit):
-        return self.con.execute(
-            "select id from orders where status = 'processing' order by created_at, id limit %s",
-            (limit,)).fetchall()
 
     def pending_refunds(self, limit):
         return self.con.execute(

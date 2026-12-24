@@ -1,5 +1,12 @@
 """Задание 3.2. Сервис запущен на базе прежней версии, см. check/data/old_db.sql. Сейчас эти сценарии не проходят."""
+import psycopg
+
 from common import *  # noqa: F403
+
+
+def prepare(db: str):
+    with psycopg.connect(db, autocommit=True) as c:
+        c.execute((ROOT / "check" / "data" / "old_db.sql").read_text("utf-8"))
 
 
 @scenario("Старые балансы не потерялись и стали бессрочными бонусами")
@@ -68,3 +75,11 @@ def _():
     wait(lambda: bonuses(u)["pending"] == 1 and bonuses(friend)["pending"] == 1, "pending у покупателя и друга", 3)
     reach(o["id"], "completed")
     eq((bonuses(u), bonuses(friend)), ({"available": 1, "pending": 0, "burning": []},) * 2, "после выполнения")
+
+
+@scenario("Два экземпляра сервиса: десять заказов разом на 300 бонусов, проходят три")
+def _():
+    with second_instance():
+        u = user(bonuses=300)
+        codes = [r.status_code for r in together(lambda i: post(order_body(u, pay_bonuses=100), (SHOP, SHOP2)[i % 2]), 10)]
+        eq((codes.count(201), available(u)), (3, 0), f"создано заказов и остаток, ответы {codes}")

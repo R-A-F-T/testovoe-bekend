@@ -73,3 +73,20 @@ def _():
     eq(reach(o["id"], "completed", 20)["delivered"], 2, "выдано")
     time.sleep(1)
     eq((len(bought(p)), available(u), refunded(o["id"])), (2, 2, []), "закупы, кешбэк, возвраты")
+
+
+@scenario("Два экземпляра сервиса на одной базе: каждая штука куплена один раз")
+def _():
+    with second_instance():
+        made = []
+        for _ in range(4):
+            p = plan(delay=1, answers=["ok", "error_created"])
+            u = user()
+            o = order(u, qty=3, fields={"player_id": p})
+            pay(o["id"], copies=2)
+            made.append((o, p, u))
+        for o, p, u in made:
+            eq(reach(o["id"], "completed")["delivered"], 3, "выдано")
+        time.sleep(2)
+        for o, p, u in made:
+            eq((len(bought(p)), available(u), refunded(o["id"])), (3, 3, []), "закупы, кешбэк, возвраты")

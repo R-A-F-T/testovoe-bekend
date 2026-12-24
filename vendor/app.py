@@ -1,4 +1,4 @@
-"""Учебные поставщик и касса. Всё хранится в памяти: перезапустил — чисто."""
+"""Учебные поставщики и касса. Всё хранится в памяти: перезапустил — чисто."""
 import hashlib
 import hmac
 import json
@@ -11,11 +11,13 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 
 SHOP_URL = os.getenv("SHOP_URL", "http://127.0.0.1:8000")
 API_KEY = os.getenv("SUPPLIER_KEY", "test-key")
 SUPPLIER_SECRET = os.getenv("SUPPLIER_WEBHOOK_SECRET", "supplier-secret")
 PAY_SECRET = os.getenv("PAY_WEBHOOK_SECRET", "pay-secret")
+B_TOKEN = os.getenv("SUPPLIER_B_TOKEN", "b-token")
 CATALOG = json.loads(
     Path(os.getenv("CATALOG_FILE", Path(__file__).with_name("catalog.json"))).read_text("utf-8")
 )
@@ -176,6 +178,96 @@ def find_orders(client_ref: str, x_api_key: str | None = Header(None)):
     return [o for o in orders.values() if o["client_ref"] == client_ref]
 
 
+# ---------- второй поставщик: свой API, цены в копейках, вебхуков нет ----------
+
+def b_defaults() -> dict:
+    return {p["sku"]: {"price_kopecks": int(Decimal(p["cost"]) * 100) + 200, "in_stock": True} for p in CATALOG}
+
+
+b_items = b_defaults()
+b_state = {"down": False}
+b_purchases: dict[str, dict] = {}
+
+
+def b_fail(status: int, kind: str):
+    return JSONResponse({"error": {"type": kind}}, status)
+
+
+def b_guard(authorization: str | None):
+    if authorization != f"Bearer {B_TOKEN}":
+        return b_fail(401, "unauthorized")
+    if b_state["down"]:
+        return b_fail(503, "unavailable")
+
+
+def b_finish(purchase: dict, state: str, delay: float):
+    time.sleep(delay)
+    with lock:
+        purchase["state"] = state
+
+
+@app.get("/b/catalog")
+def b_catalog(authorization: str | None = Header(None)):
+    if bad := b_guard(authorization):
+        return bad
+    return {"items": [{"code": code, **item} for code, item in b_items.items()]}
+
+
+@app.post("/b/accounts/lookup")
+def b_lookup(body: dict, authorization: str | None = Header(None)):
+    if bad := b_guard(authorization):
+        return bad
+    account = body.get("account") or {}
+    pack = packs.get(body.get("code"))
+    if not pack or set(account) != set(pack["fields"]):
+        return b_fail(422, "bad_account")
+    if str(account["player_id"]).startswith("404"):
+        return {"found": False}
+    return {"found": True, "name": f"Player_{account['player_id']}"}
+
+
+@app.post("/b/purchases")
+def b_purchase(body: dict, authorization: str | None = Header(None)):
+    if bad := b_guard(authorization):
+        return bad
+    account = body.get("account") or {}
+    pack = packs.get(body.get("code"))
+    if not body.get("ref"):
+        return b_fail(422, "ref_required")
+    if not pack or set(account) != set(pack["fields"]):
+        return b_fail(422, "bad_account")
+    with lock:
+        if body["ref"] in b_purchases:
+            return b_purchases[body["ref"]]
+        if not b_items[body["code"]]["in_stock"]:
+            return b_fail(409, "out_of_stock")
+        plan = plans.setdefault(str(account["player_id"]), {})
+        finals = plan.get("finals") or []
+        final = finals.pop(0) if finals else "COMPLETED"
+        purchase = {"purchase_id": str(uuid.uuid4()), "ref": body["ref"], "code": body["code"],
+                    "account": account, "state": "queued"}
+        b_purchases[body["ref"]] = purchase
+        delay = plan.get("delay", 0.2)
+    state = "done" if final == "COMPLETED" else "rejected"
+    threading.Thread(target=b_finish, args=(purchase, state, delay), daemon=True).start()
+    return {**purchase, "state": "queued"}
+
+
+@app.get("/b/purchases/{purchase_id}")
+def b_get(purchase_id: str, authorization: str | None = Header(None)):
+    if bad := b_guard(authorization):
+        return bad
+    found = [p for p in b_purchases.values() if p["purchase_id"] == purchase_id]
+    return found[0] if found else b_fail(404, "not_found")
+
+
+@app.get("/b/purchases")
+def b_find(ref: str, authorization: str | None = Header(None)):
+    if bad := b_guard(authorization):
+        return bad
+    return {"items": [p for p in b_purchases.values() if p["ref"] == ref]}
+
+
 # ---------- касса ----------
 
 @app.post("/pay/invoices", status_code=201)
@@ -238,6 +330,25 @@ def set_state(body: dict):
             packs[body["sku"]].update({k: body[k] for k in ("cost", "available") if k in body})
         state.update({k: body[k] for k in state if k in body})
     return {"ok": True}
+
+
+@app.post("/control/b")
+def set_b(body: dict):
+    """{"down"} или {"code", "price_kopecks", "in_stock"}; {"reset": true} возвращает всё как было"""
+    with lock:
+        if body.get("reset"):
+            b_items.update(b_defaults())
+            b_state["down"] = False
+        if "down" in body:
+            b_state["down"] = body["down"]
+        if "code" in body:
+            b_items[body["code"]].update({k: body[k] for k in ("price_kopecks", "in_stock") if k in body})
+    return {"ok": True}
+
+
+@app.get("/control/b/purchases")
+def seen_b(player_id: str):
+    return [p for p in b_purchases.values() if str(p["account"]["player_id"]) == player_id]
 
 
 @app.post("/control/pay")

@@ -5,12 +5,13 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
-SHOP, VENDOR = "http://127.0.0.1:8000", "http://127.0.0.1:9000"
+SHOP, SHOP2, VENDOR = "http://127.0.0.1:8000", "http://127.0.0.1:8001", "http://127.0.0.1:9000"
 http = httpx.Client(timeout=40)
 SCENARIOS = []
 service = None  # ваш сервис: run.py кладёт сюда Service, сценарии могут его убить и поднять
@@ -89,8 +90,8 @@ def order_body(user_id, game="star-arena", pack="sa-100", qty=1, promo=None, pay
             "fields": fields, "promo": promo, "pay_bonuses": pay_bonuses}
 
 
-def post(body) -> httpx.Response:
-    return httpx.post(f"{SHOP}/orders", json=body, timeout=40)
+def post(body, base: str = SHOP) -> httpx.Response:
+    return httpx.post(f"{base}/orders", json=body, timeout=40)
 
 
 def order(user_id, **kw) -> dict:
@@ -146,6 +147,30 @@ def state(**kw):
     http.post(f"{VENDOR}/control/state", json=kw).raise_for_status()
 
 
+def supplier_b(**kw):
+    """Второй поставщик: down, или code с price_kopecks и in_stock, или reset."""
+    http.post(f"{VENDOR}/control/b", json=kw).raise_for_status()
+
+
+def bought_b(player_id) -> list:
+    return http.get(f"{VENDOR}/control/b/purchases", params={"player_id": player_id}).json()
+
+
+def fast(fn, limit_ms: int, what: str):
+    """Пять вызовов после одного пробного; половина из них должна уложиться в limit_ms."""
+    started = time.perf_counter()
+    fn()
+    if (first := (time.perf_counter() - started) * 1000) > limit_ms * 5:
+        raise AssertionError(f"{what}: {first:.0f} мс, нужно не дольше {limit_ms} мс")
+    times = []
+    for _ in range(5):
+        started = time.perf_counter()
+        fn()
+        times.append((time.perf_counter() - started) * 1000)
+    if (median := sorted(times)[2]) > limit_ms:
+        raise AssertionError(f"{what}: {median:.0f} мс, нужно не дольше {limit_ms} мс")
+
+
 def advance(**kw):
     seconds = kw.get("days", 0) * 86400 + kw.get("minutes", 0) * 60 + kw.get("seconds", 0)
     http.post(f"{SHOP}/test/advance", json={"seconds": seconds}).raise_for_status()
@@ -177,8 +202,9 @@ def split_is(o: dict, clan, cashback, referral, discount, shop):
 class Service:
     """Процесс, который можно убить посреди работы и поднять снова."""
 
-    def __init__(self, cmd, cwd, env, url, log):
-        self.cmd, self.cwd, self.env, self.url, self.log = cmd, cwd, env, url, log
+    def __init__(self, cmd, cwd, env, url, log, port=8000):
+        self.template, self.cwd, self.env, self.url, self.log = cmd, cwd, env, url, log
+        self.cmd = cmd.replace("{port}", str(port)) if isinstance(cmd, str) else cmd
         self.proc = None
 
     def start(self):
@@ -199,3 +225,17 @@ class Service:
         if self.proc and self.proc.poll() is None:
             os.killpg(self.proc.pid, signal.SIGKILL)
             self.proc.wait()
+
+
+@contextmanager
+def second_instance():
+    """Поднимает второй экземпляр сервиса на порту 8001 с той же базой."""
+    if "{port}" not in service.template:
+        raise AssertionError("в команде запуска нет {port}: второй экземпляр не поднять")
+    other = Service(service.template, service.cwd, service.env, f"{SHOP2}/games",
+                    open(service.log.name + ".second", "w"), port=8001)
+    try:
+        other.start()
+        yield
+    finally:
+        other.kill()

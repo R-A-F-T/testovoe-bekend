@@ -4,10 +4,11 @@ import os
 import re
 import time
 import uuid
+from datetime import timedelta, timezone
 
 import httpx
 import psycopg
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from helpers import check_sign, get_cashback, get_clan, get_referral, money
@@ -284,6 +285,61 @@ def get_order(order_id: str):
     if not o:
         return err("заказ не найден", 404)
     return o
+
+
+@app.get("/users/{user_id}/orders")
+def user_orders(user_id: str, page: int = 1, per_page: int = 20):
+    con = connect()
+    cur = con.cursor()
+    cur.execute("select id, created_at from orders where user_id = '%s'" % user_id)
+    rows = cur.fetchall()
+    con.close()
+    rows.sort(key=lambda r: (r[1], r[0]), reverse=True)
+    items = [order_json(r[0]) for r in rows]
+    start = (page - 1) * per_page
+    return {"total": len(items), "page": page, "items": items[start:start + per_page]}
+
+
+@app.get("/orders")
+def find_orders(player_id: str):
+    # для поддержки: заказы по ID игрока
+    con = connect()
+    cur = con.cursor()
+    cur.execute("select id, fields, created_at from orders")
+    found = []
+    for r in cur.fetchall():
+        if json.loads(r[1]).get("player_id") == player_id:
+            found.append(r)
+    con.close()
+    found.sort(key=lambda r: (r[2], r[0]), reverse=True)
+    return [order_json(r[0]) for r in found[:50]]
+
+
+@app.get("/reports/sales")
+def sales_report(date_from: str = Query(alias="from"), date_to: str = Query(alias="to")):
+    # продажи по дням и играм, дни по Москве
+    con = connect()
+    cur = con.cursor()
+    cur.execute("select game, status, total, delivered, created_at from orders")
+    rows = cur.fetchall()
+    con.close()
+    msk = timezone(timedelta(hours=3))
+    res = {}
+    for r in rows:
+        day = r[4].astimezone(msk).strftime("%Y-%m-%d")
+        if day < date_from or day > date_to:
+            continue
+        if r[1] != "completed" and r[1] != "partially_completed":
+            continue
+        if (day, r[0]) not in res:
+            res[(day, r[0])] = [0, 0, 0.0]
+        res[(day, r[0])][0] += 1
+        res[(day, r[0])][1] += r[3]
+        res[(day, r[0])][2] += r[2]
+    out = []
+    for k in sorted(res):
+        out.append({"date": k[0], "game": k[1], "orders": res[k][0], "delivered": res[k][1], "revenue": money(res[k][2])})
+    return out
 
 
 @app.post("/webhooks/pay")

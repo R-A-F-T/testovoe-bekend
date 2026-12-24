@@ -21,19 +21,20 @@ from common import ROOT, SHOP, VENDOR, Service
 DATA = ROOT / "check" / "data"
 TASKS = {
     "1.1": {},
-    "1.2": {},
-    "2.1": {"shop": DATA / "shop_three_games.json", "catalog": DATA / "catalog_three_games.json"},
+    "1.2": {"shop": DATA / "shop_three_games.json", "catalog": DATA / "catalog_three_games.json"},
+    "2.1": {},
     "2.2": {},
     "3.1": {},
-    "3.2": {"seed": DATA / "old_db.sql"},
+    "3.2": {},
+    "3.3": {},
 }
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", choices=sorted(TASKS), help="номер задания; без него идёт только страховочная сетка")
-    ap.add_argument("--start", default=f"{sys.executable} -m uvicorn main:app --port 8000 --log-level warning",
-                    help="команда запуска сервиса на порту 8000")
+    ap.add_argument("--start", default=f"{sys.executable} -m uvicorn main:app --port {{port}} --log-level warning",
+                    help="команда запуска сервиса; вместо {port} подставится порт")
     ap.add_argument("--cwd", default=str(ROOT / "shop"), help="папка, из которой её запускать")
     ap.add_argument("--db", default="postgresql://postgres:postgres@127.0.0.1:5432/shop")
     ap.add_argument("--only", default="", help="запустить сценарии, где в названии есть этот текст")
@@ -42,22 +43,21 @@ def main():
 
     importlib.import_module("base")
     net = len(common.SCENARIOS)
-    if args.task:
-        importlib.import_module("task_" + args.task.replace(".", "_"))
+    module = importlib.import_module("task_" + args.task.replace(".", "_")) if args.task else None
 
     name = "check_" + uuid.uuid4().hex[:8]
     with psycopg.connect(args.db, autocommit=True) as c:
         c.execute(sql.SQL("create database {}").format(sql.Identifier(name)))
     db = psycopg.conninfo.make_conninfo(args.db, dbname=name)
-    if "seed" in task:
-        with psycopg.connect(db, autocommit=True) as c:
-            c.execute(task["seed"].read_text("utf-8"))
+    if hasattr(module, "prepare"):
+        module.prepare(db)  # база прежней версии с данными
     logs = Path(tempfile.mkdtemp(prefix="check-"))
     env = {
         "DATABASE_URL": db, "VENDOR_URL": VENDOR, "SHOP_URL": SHOP,
         "SHOP_FILE": str(task.get("shop", ROOT / "shop.json")),
         "CATALOG_FILE": str(task.get("catalog", ROOT / "vendor" / "catalog.json")),
         "SUPPLIER_KEY": "test-key", "SUPPLIER_WEBHOOK_SECRET": "supplier-secret", "PAY_WEBHOOK_SECRET": "pay-secret",
+        "SUPPLIER_B_URL": VENDOR + "/b", "SUPPLIER_B_TOKEN": "b-token",
         "TEST_MODE": "1",
     }
     vendor = Service([sys.executable, "-m", "uvicorn", "app:app", "--port", "9000", "--log-level", "warning"],
@@ -77,6 +77,7 @@ def main():
                 shown = group
             total += 1
             common.state(funds=True, check_down=False, refund_failures=0)
+            common.supplier_b(reset=True)
             try:
                 fn()
                 print(f"  ок    {title}", flush=True)

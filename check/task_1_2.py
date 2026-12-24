@@ -1,76 +1,55 @@
-"""Задание 1.2. Сейчас эти сценарии не проходят."""
+"""Задание 1.2. Сервис запущен с check/data/shop_three_games.json. Сейчас эти сценарии не проходят."""
 from common import *  # noqa: F403
 
-
-def raw(body) -> httpx.Response:
-    return httpx.post(f"{SHOP}/orders", json=body)
+TANK = {"player_id": "TR-12345", "region": "kz", "platform": "mobile"}
 
 
-@scenario("Неверное тело запроса: 422 bad_request, а не 500")
+def tank(user_id, pack="tr-gold", **fields) -> dict:
+    return order_body(user_id, "tank-rally", pack, fields={**TANK, **fields})
+
+
+def tank_order(user_id, pack="tr-gold") -> dict:
+    r = post(tank(user_id, pack))
+    if r.status_code != 201:
+        raise AssertionError(f"заказ в третьей игре не создан: {r.status_code} {r.text[:200]}")
+    return r.json()
+
+
+@scenario("Третья игра есть на витрине")
+def _():
+    games = {g["slug"]: g for g in http.get(f"{SHOP}/games").json()}
+    eq(sorted(games), ["nova-legends", "star-arena", "tank-rally"], "игры")
+    eq([f["name"] for f in games["tank-rally"]["fields"]], ["player_id", "region", "platform"], "поля")
+    eq(games["tank-rally"]["fields"][1]["options"], ["ru", "kz"], "варианты региона")
+    eq(games["tank-rally"]["packs"], [{"id": "tr-gold", "title": "1000 золота", "price": "500.00"},
+                                      {"id": "tr-mini", "title": "100 золота", "price": "90.00"}], "товары")
+
+
+@scenario("Заказ в третьей игре: проценты игры, закуп, начисление")
+def _():
+    friend = user()
+    u = user(referrer=friend)
+    o = tank_order(u)
+    eq((o["total"], o["nickname"]), ("500.00", "Player_TR-12345"), "сумма и ник")
+    split_is(o, 0, 24, 12, "0.00", "84.00")
+    pay(o["id"])
+    reach(o["id"], "completed")
+    eq((available(u), available(friend)), (24, 12), "кешбэк и рефералка")
+
+
+@scenario("Процент товара важнее процента игры, 0 — это тоже процент")
+def _():
+    o = tank_order(user(referrer=user(), inviter=user()), "tr-mini")
+    split_is(o, 2, 0, 3, "0.00", "25.00")
+
+
+@scenario("Поля третьей игры проверяются по её описанию")
 def _():
     u = user()
-    body = order_body(u)
-    for change in ({"qty": 0}, {"qty": 11}, {"qty": "два"}, {"qty": 1.5}, {"pay_bonuses": -5}, {"pay_bonuses": "много"},
-                   {"fields": None}, {"fields": "71234567"}, {"game": None}):
-        refused(raw({**body, **change}), 422, "bad_request")
-    for key in ("game", "pack", "qty", "fields"):
-        refused(raw({k: v for k, v in body.items() if k != key}), 422, "bad_request")
-    refused(raw([1, 2, 3]), 422, "bad_request")
-    eq(available(u), 0, "бонусы после отказов")
-
-
-@scenario("Нет игры или товара: 422 unknown_pack")
-def _():
-    u = user()
-    refused(post(order_body(u, pack="sa-999")), 422, "unknown_pack")
-    refused(post(order_body(u, game="chess")), 422, "unknown_pack")
-    refused(post(order_body(u, game="nova-legends", pack="sa-100")), 422, "unknown_pack")
-
-
-@scenario("Поля не подходят игре: 422 bad_fields")
-def _():
-    u = user()
-    nova = {"player_id": player(), "server": "eu"}
-    refused(post(order_body(u, fields={})), 422, "bad_fields")
-    refused(post(order_body(u, fields={"player_id": "1234567abc"})), 422, "bad_fields")
-    refused(post(order_body(u, fields={"player_id": 71234567})), 422, "bad_fields")
-    refused(post(order_body(u, fields={"player_id": player(), "server": "eu"})), 422, "bad_fields")
-    refused(post(order_body(u, "nova-legends", "nl-60", fields={**nova, "server": "mars"})), 422, "bad_fields")
-    refused(post(order_body(u, "nova-legends", "nl-60", fields={"player_id": nova["player_id"]})), 422, "bad_fields")
-
-
-@scenario("Покупатель, игрок, промокод, бонусы: свой код на каждый отказ")
-def _():
-    u = user(bonuses=300)
-    refused(post(order_body("нет-такого")), 422, "unknown_user")
-    refused(post(order_body(u, fields={"player_id": "40412345"})), 422, "player_not_found")
-    refused(post(order_body(u, promo="NOPE")), 422, "promo_invalid")
-    refused(post(order_body(u, pay_bonuses=301)), 422, "not_enough_bonuses")
-    refused(post(order_body(None, pay_bonuses=1)), 422, "not_enough_bonuses")
-    refused(post(order_body(u, pay_bonuses=300)), 422, "too_many_bonuses")
-    eq(available(u), 300, "бонусы после отказов")
-    order(user(), promo="LAST")
-    refused(post(order_body(u, promo="LAST")), 409, "promo_used")
-
-
-@scenario("Поставщик: 409 cannot_sell и 503 supplier_unavailable")
-def _():
-    state(sku="SA500", available=False)
-    try:
-        refused(post(order_body(user(), pack="sa-500")), 409, "cannot_sell")
-    finally:
-        state(sku="SA500", available=True)
-    state(check_down=True)
-    refused(post(order_body(user())), 503, "supplier_unavailable")
-
-
-@scenario("Чего нет, того нет: 404 not_found")
-def _():
-    refused(http.get(f"{SHOP}/orders/нет-такого"), 404, "not_found")
-    refused(http.get(f"{SHOP}/users/нет-такого/bonuses"), 404, "not_found")
-
-
-@scenario("В ответе об ошибке только code")
-def _():
-    for r in (post(order_body(user(), pack="sa-999")), raw({}), http.get(f"{SHOP}/orders/нет-такого")):
-        eq(sorted(r.json()), ["code"], "поля ответа")
+    tank_order(u)
+    refused(post(tank(u, player_id="71234567")))
+    refused(post(tank(u, player_id="TR-123456")))
+    refused(post(tank(u, region="us")))
+    refused(post(tank(u, extra="1")))
+    refused(post(order_body(u, "tank-rally", "tr-gold", fields={"player_id": "TR-12345", "region": "ru"})))
+    refused(post(order_body(u, "tank-rally", "sa-100", fields=TANK)))

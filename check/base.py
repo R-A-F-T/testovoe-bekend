@@ -110,9 +110,10 @@ def _():
     refused(post(order_body(u, pay_bonuses=5)))
 
 
-@scenario("Товара у поставщика нет: заказ не создаётся")
+@scenario("Товара нет ни у одного поставщика: заказ не создаётся")
 def _():
     state(sku="SA500", available=False)
+    supplier_b(code="SA500", in_stock=False)
     try:
         refused(post(order_body(user(), pack="sa-500")))
     finally:
